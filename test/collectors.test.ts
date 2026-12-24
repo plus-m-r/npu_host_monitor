@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cpuUsagePct, CpuLine, readCpuRaw } from '../src/collectors/cpu';
-import { readMemory } from '../src/collectors/memory';
+import { parseMeminfo, readMemory } from '../src/collectors/memory';
 import { readNetRaw } from '../src/collectors/net';
 import { readDiskRaw } from '../src/collectors/disk';
 
@@ -39,6 +39,63 @@ test('readMemory returns positive total on Linux', { skip: !hasProc }, () => {
   const m = readMemory();
   assert.ok(m.total > 0, 'MemTotal should be positive');
   assert.ok(m.used >= 0 && m.used <= m.total);
+});
+
+// Captured from a real /proc/meminfo; kept literal so the arithmetic is proven
+// without racing the live file (other test files run in parallel).
+const SAMPLE_MEMINFO = [
+  'MemTotal:       16173608 kB',
+  'MemFree:        13134508 kB',
+  'MemAvailable:   13476560 kB',
+  'Buffers:           34308 kB',
+  'Cached:           433476 kB',
+  'SwapCached:        31248 kB',
+  'Active:           964284 kB',
+  'Inactive:        1325112 kB',
+  'SReclaimable:     200000 kB',
+  'Shmem:             60000 kB',
+  'SwapTotal:       4194304 kB',
+  'SwapFree:        1888428 kB',
+  '',
+].join('\n');
+
+const K = 1024;
+
+test('parseMeminfo: used is total - MemAvailable, cache nets out Shmem', () => {
+  const m = parseMeminfo(SAMPLE_MEMINFO);
+  assert.equal(m.total, 16173608 * K);
+  assert.equal(m.free, 13134508 * K);
+  assert.equal(m.buffers, 34308 * K);
+  // htop-style: reclaimable cache and buffers count as available, not as used.
+  assert.equal(m.used, (16173608 - 13476560) * K);
+  assert.equal(m.cache, (433476 + 200000 - 60000) * K);
+  assert.equal(m.swapUsed, (4194304 - 1888428) * K);
+  assert.equal(m.swapTotal, 4194304 * K);
+});
+
+test('parseMeminfo: kernels without MemAvailable fall back to free+Buffers+Cached', () => {
+  const noAvail = SAMPLE_MEMINFO.split('\n').filter((l) => !l.startsWith('MemAvailable')).join('\n');
+  const m = parseMeminfo(noAvail);
+  assert.equal(m.used, (16173608 - (13134508 + 34308 + 433476)) * K);
+});
+
+test('parseMeminfo: an unusable file yields zeroes rather than NaN', () => {
+  const m = parseMeminfo('garbage\nMemTotal:  not-a-number kB\n');
+  assert.equal(m.total, 0);
+  assert.equal(m.used, 0);
+});
+
+test('readMemory follows a live allocation, so the figure is never cached', { skip: !hasProc }, () => {
+  const before = readMemory().used;
+  const hold = Buffer.alloc(256 * 1024 * 1024, 1);
+  let sum = 0;
+  for (let i = 0; i < hold.length; i += 4096) {
+    sum += hold[i]; // touch every page so the kernel really commits them
+  }
+  const after = readMemory().used;
+  assert.ok(sum > 0);
+  // Only direction is asserted: parallel test processes move system memory too.
+  assert.ok(after > before, `used should rise after allocating (${before} -> ${after})`);
 });
 
 test('readCpuRaw discovers at least one core', { skip: !hasProc }, () => {

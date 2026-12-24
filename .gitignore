@@ -1,6 +1,25 @@
+# dependencies
 node_modules/
+
+# build output
 out/
+dist/
+*.tsbuildinfo
+
+# packaged extension
 *.vsix
+
+# tests / coverage
 .vscode-test/
+coverage/
+.nyc_output/
+
+# logs
 *.log
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS / editor cruft
 .DS_Store
+Thumbs.db

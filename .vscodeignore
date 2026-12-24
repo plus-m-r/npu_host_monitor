@@ -3,6 +3,12 @@
 src/**
 test/**
 out/test/**
+# scratch harnesses kept out of the package (the build only emits out/src and out/test)
+out/*.cjs
+out/*.html
+out/*.json
+out/*.js
+out/*.map
 node_modules/**
 .gitignore
 .eslintrc*

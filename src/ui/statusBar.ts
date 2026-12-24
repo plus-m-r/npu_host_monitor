@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { Snapshot } from '../core/types';
 import { AcceleratorStatus, meanUtil, maxTemp } from '../accelerators/types';
-import { bytes, one, pct, rate } from './format';
+import { bytesSmart, one, pct, pct1, rate } from './format';
 
 export type ItemKind = 'npu' | 'gpu' | 'cpu' | 'memory' | 'temp' | 'net' | 'disk';
 
@@ -62,17 +62,24 @@ export class StatusBar {
   }
 
   private render(kind: ItemKind, s: Snapshot): { text: string; tooltip?: string } | null {
+    // A container number is not a host number: mark the item, or the reader has
+    // no way to know the percentage is of a cgroup budget.
+    const confined = Boolean(s.scope?.confined);
+    const mark = confined ? '$(container) ' : '';
+    const scopeNote = s.scope ? `scope: ${s.scope.detail}` : '';
     switch (kind) {
       case 'cpu':
         return {
-          text: `$(cpu) ${pct(s.cpu.usage)}`,
-          tooltip: `CPU ${pct(s.cpu.usage)} · load ${s.cpu.load.map((l) => one(l)).join(' / ')} · ${s.cpu.cores} cores`,
+          text: `${mark}$(cpu) ${pct(s.cpu.usage)}`,
+          tooltip: `CPU ${pct(s.cpu.usage)} of ${coreCount(s.cpu.cores)} cores · load ${s.cpu.load.map((l) => one(l)).join(' / ')} (host)\n${scopeNote}`,
         };
       case 'memory': {
         const p = s.memory.total > 0 ? (s.memory.used / s.memory.total) * 100 : 0;
         return {
-          text: `$(database) ${pct(p)}`,
-          tooltip: `Memory ${bytes(s.memory.used)} / ${bytes(s.memory.total)} · swap ${bytes(s.memory.swapUsed)}`,
+          // One decimal on the percent: a rounded integer barely moves on an
+          // idle host and reads as a stalled sensor.
+          text: `${mark}$(database) ${pct1(p)}`,
+          tooltip: `Memory ${bytesSmart(s.memory.used)} / ${bytesSmart(s.memory.total)} (${pct1(p)}) · cache ${bytesSmart(s.memory.cache)} · buffers ${bytesSmart(s.memory.buffers)} · free ${bytesSmart(s.memory.free)} · swap ${bytesSmart(s.memory.swapUsed)} / ${bytesSmart(s.memory.swapTotal)}\n${scopeNote}`,
         };
       }
       case 'npu':
@@ -92,11 +99,15 @@ export class StatusBar {
           text: `$(arrow-down) ${rate(s.net.rxRate)} $(arrow-up) ${rate(s.net.txRate)}`,
           tooltip: `Network ↓ ${rate(s.net.rxRate)} ↑ ${rate(s.net.txRate)}`,
         };
-      case 'disk':
+      case 'disk': {
+        const unknown = s.disk.readRate === null || s.disk.writeRate === null;
         return {
-          text: `$(discard) ${rate(s.disk.readRate)} / ${rate(s.disk.writeRate)}`,
-          tooltip: `Disk read ${rate(s.disk.readRate)} write ${rate(s.disk.writeRate)}`,
+          text: `${mark}$(discard) ${rate(s.disk.readRate)} / ${rate(s.disk.writeRate)}`,
+          tooltip: unknown
+            ? `Disk i/o is not accounted for this cgroup, so nothing is shown\n${scopeNote}`
+            : `Disk read ${rate(s.disk.readRate)} write ${rate(s.disk.writeRate)}${s.scope?.confined ? ' (cgroup accounted)' : ''}\n${scopeNote}`,
         };
+      }
       default:
         return null;
     }
@@ -119,6 +130,11 @@ export class StatusBar {
     }
     this.entries = [];
   }
+}
+
+/** A CPU quota is fractional (0.75 cores); do not round it away. */
+function coreCount(n: number): string {
+  return n < 10 ? String(Math.round(n * 100) / 100) : String(Math.round(n));
 }
 
 export function label(kind: ItemKind): string {

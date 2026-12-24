@@ -1,8 +1,8 @@
 {
   "name": "npu-monitor",
   "displayName": "NPU Host Monitor",
-  "description": "Monitor NVIDIA GPU, Ascend NPU, CPU, memory, network and disks of the host VS Code runs on — status bar + a lightweight panel. Pure TypeScript, reads /proc and /sys, parses nvidia-smi and npu-smi.",
-  "version": "0.2.1",
+  "description": "Monitor NVIDIA GPU, Ascend NPU, CPU, memory, network, disks and the busiest processes of the host VS Code runs on — status bar + a customizable panel. Pure TypeScript, reads /proc and /sys, parses nvidia-smi and npu-smi.",
+  "version": "0.5.0",
   "publisher": "plusml",
   "repository": {
     "type": "git",
@@ -26,7 +26,8 @@
     "memory",
     "htop",
     "host",
-    "gpu"
+    "gpu",
+    "processes"
   ],
   "os": [
     "linux"
@@ -45,6 +46,16 @@
       {
         "command": "npuMonitor.refresh",
         "title": "Refresh",
+        "category": "Host Monitor"
+      },
+      {
+        "command": "npuMonitor.printProcesses",
+        "title": "Print Top Processes",
+        "category": "Host Monitor"
+      },
+      {
+        "command": "npuMonitor.resetLayout",
+        "title": "Reset Panel Card Layout",
         "category": "Host Monitor"
       },
       {
@@ -120,6 +131,49 @@
           "type": "string",
           "default": "nvidia-smi",
           "description": "Path or name of the nvidia-smi executable."
+        },
+        "npuMonitor.shareBackend": {
+          "type": "boolean",
+          "default": true,
+          "description": "Share a single sampling backend across all VS Code windows on the same host, so multiple SSH connections reuse one set of npu-smi/nvidia-smi reads instead of sampling per window. Turn off to let every window sample independently."
+        },
+        "npuMonitor.processes.top": {
+          "type": "number",
+          "default": 8,
+          "minimum": 0,
+          "maximum": 200,
+          "description": "How many busiest processes to keep and show (ranked by CPU and by memory). 0 disables process sampling entirely, which also skips reading /proc/<pid> in the backend."
+        },
+        "npuMonitor.processes.log": {
+          "type": "boolean",
+          "default": false,
+          "description": "Print the top-process list into the Host Monitor output channel on every refresh. Off by default; use the 'Host Monitor: Print Top Processes' command for a one-off dump."
+        },
+        "npuMonitor.scope.mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "host",
+            "container"
+          ],
+          "default": "auto",
+          "markdownDescription": "Which resources the panel reports. `auto` switches to the container's own budget when the cgroup we run in is actually confined — a CPU quota or `cpuset`, a memory limit — so CPU percent, core count and memory totals describe the container instead of the whole machine; `host` always reports the machine and skips every cgroup read; `container` forces cgroup accounting even for an unlimited container. Read-only: the extension never writes to `/sys/fs/cgroup`. Changing this restarts the shared sampling backend."
+        },
+        "npuMonitor.panel.chartHeight": {
+          "type": "number",
+          "default": 72,
+          "minimum": 24,
+          "maximum": 600,
+          "description": "Default height in pixels of the trend charts in the panel, i.e. how much vertical room a trend gets. Drag the grip at the bottom of a card to stretch individual cards; double-click the grip to restore this default. Per-window display setting."
+        },
+        "npuMonitor.memory.chartScale": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "total"
+          ],
+          "default": "auto",
+          "description": "Vertical axis of the memory trend chart. 'auto' fits the observed band so slow drift stays visible and prints the band under the chart; 'total' keeps the 0..MemTotal scale for absolute perspective. Per-window display setting."
         }
       }
     }

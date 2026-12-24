@@ -9,17 +9,23 @@ function kb(bytesValue: number): number {
 }
 
 export function readMemory(): MemoryMetrics {
-  const map = new Map<string, number>();
+  let text: string;
   try {
-    const text = fs.readFileSync(PROC_MEMINFO, 'utf8');
-    for (const line of text.split('\n')) {
-      const m = /^(\w+):\s+(\d+)\s*kB/.exec(line);
-      if (m) {
-        map.set(m[1], Number(m[2]));
-      }
-    }
+    text = fs.readFileSync(PROC_MEMINFO, 'utf8');
   } catch {
     return { total: 0, used: 0, free: 0, cache: 0, buffers: 0, swapTotal: 0, swapUsed: 0 };
+  }
+  return parseMeminfo(text);
+}
+
+/** Pure so the arithmetic can be tested on a captured file, not a live one. */
+export function parseMeminfo(text: string): MemoryMetrics {
+  const map = new Map<string, number>();
+  for (const line of text.split('\n')) {
+    const m = /^(\w+):\s+(\d+)\s*kB/.exec(line);
+    if (m) {
+      map.set(m[1], Number(m[2]));
+    }
   }
 
   const get = (k: string) => map.get(k) ?? 0;

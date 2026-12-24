@@ -10,9 +10,13 @@ Pure TypeScript. It reads `/proc` and `/sys` directly and parses `npu-smi`, so t
 
 - **Status bar**: NPU / CPU / memory / temperature / network / disk, any subset, in your order, left or right.
 - **Panel** (`Host Monitor: Open`, or click a status bar item): cards for NPU, CPU (per‑core), memory (htop‑style, cache not counted as used), network and disk, each with an in‑memory sparkline.
+- **Your layout, per window**: the panel toolbar toggles any card on/off and drag‑reorders them; the strip at the bottom of a card drags its charts taller or shorter (double‑click it to reset). The choice is stored in the window's workspace state — other windows and the shared backend keep their own.
+- **Container-aware scope**: when VS Code runs inside a container or a bounded slice, the numbers are the *container's* — its CPU quota (`0.75` core is a real budget here), its `cpuset`, its `memory.max` — not the machine's. See [Container vs. host scope](#container-vs-host-scope).
+- **Top processes**: `/proc/<pid>/stat` is ranked by CPU (delta of `utime+stime`, 100% = one core) and by memory (RSS), with PID, owner, name, CPU%, MEM% and RSS. Click the CPU / MEM header to re-sort; the backend keeps the union of both rankings so a quiet memory hog still shows up.
 - **Ascend NPU**: per‑card AICore %, HBM used/total, power, temperature and health, parsed from `npu-smi` in a version‑tolerant way.
-- **Graceful degradation**: no `npu-smi` / no device → the NPU card simply says so; system metrics keep working.
-- **No telemetry**: everything stays in your VS Code window.
+- **Graceful degradation**: no `npu-smi` / no device → that accelerator contributes **no card**; system metrics keep working.
+- **Many windows, one sampler**: several VS Code / Remote‑SSH windows on the same host share a single sampling backend over a local Unix socket, so `npu-smi` / `nvidia-smi` is run once per host instead of once per window. If the backend window closes, another takes over automatically. Toggle with `npuMonitor.shareBackend`.
+- **No telemetry**: everything stays on your host.
 
 ## NPU metrics
 
@@ -28,6 +32,35 @@ Collected from `npu-smi info`:
 
 The parser anchors on device rows (an integer id plus a valid Health cell), never on the header, so it stays correct across generations (910B / 910B2/3/4, 950DT, …).
 
+## Memory numbers
+
+`used` follows the htop definition: **`MemTotal - MemAvailable`**, i.e. reclaimable page cache and buffers do *not* count as used. So `2.5 GB used / 12.6 GB free / 15.4 GB total` is self-consistent, and it differs slightly from `free -m`, which subtracts all of buff/cache.
+
+On an idle host this figure legitimately drifts by only single-digit MB per refresh. To keep that from reading as a stalled sensor, memory prints three significant digits (`2.59 GB`), leads with a one-decimal percentage, and draws its trend on an auto-fitted band that is labelled under the chart. Set `npuMonitor.memory.chartScale` to `total` to pin the axis to 0..MemTotal instead.
+
+## Container vs. host scope
+
+`/proc/meminfo` and `/proc/stat` describe the **host** even inside a container (unless `lxcfs` is mounted), so a devcontainer pinned to 4 CPUs and 8 GB would happily report 94 cores and 15.4 GB. When the cgroup this extension runs in is actually bounded, everything switches to the container's own budget:
+
+| Card | Inside a confined cgroup |
+| --- | --- |
+| CPU | Percent of the container's quota or `cpuset`, from `cpu.stat usage_usec` — **100% means the quota is fully burnt**, not the machine busy. A quota is fractional, so the header reads `of 0.75 cores`. Percentages never split across invisible cores, so there is no per-core strip for a plain quota (a `cpuset` does get one, labelled with the real cpu ids). |
+| Throttling | `throttled_usec` share of the interval, i.e. how much of the window the kernel refused to schedule us — the usual reason a bounded container feels slow. |
+| Memory | `memory.max` as the denominator, charged `anon` as used and `file` as cache, `memory.swap.max` for swap — the `docker stats` / OOM-accounting view. |
+| Processes | Only the pids listed in `cgroup.procs`, so host neighbours do not leak into the list. |
+| Disk | Bytes from this cgroup's `io.stat`. If the io controller is not delegated to us, the card shows **nothing** rather than the host's `diskstats`. |
+| Network | Left host-wide on purpose: a container has its own network namespace, so `/proc/net/dev` is already the container's traffic. |
+
+Every confined card also keeps a `whole host` reference line, so the two views are never confused, and the status bar shows a `$(container)` marker plus the resolved scope (`cgroup v2 · 0.75 CPU quota · 0.31 GB limit`).
+
+`npuMonitor.scope.mode` picks the policy: `auto` (default — confine only when a limit really exists), `host` (always the machine, and no cgroup file is read at all), `container` (force cgroup accounting even for an unlimited container).
+
+All of it is read-only: `/proc/self/cgroup`, the files under our own cgroup directory, and the existence of marker files such as `/.dockerenv`. Nothing is ever written to `/sys/fs/cgroup`, no directory is created, no other user's `/proc/<pid>` is opened, and no extra-privileged command is run — anything a locked-down container forbids simply degrades to the host figure with a note instead of an error.
+
+## Chart amplitude
+
+Auto-fitted bands already make a slow drift visible, but a short trend window is still a short line. Drag the grip at the bottom of any card between 24 and 600 px to stretch just that card's charts; double-click restores `npuMonitor.panel.chartHeight` (72 by default). The sparklines scale through `viewBox` with `vector-effect="non-scaling-stroke"`, so height changes amplitude without thickening the line.
+
 ## Settings
 
 | Setting | Default | Meaning |
@@ -38,11 +71,22 @@ The parser anchors on device rows (an integer id plus a valid Health cell), neve
 | `npuMonitor.history.points` | `180` | Samples kept in memory for sparklines. `0` disables charts |
 | `npuMonitor.npu.enabled` | `true` | Collect NPU metrics via `npu-smi` |
 | `npuMonitor.npu.command` | `npu-smi` | Path or name of the `npu-smi` executable |
+| `npuMonitor.gpu.enabled` / `.command` | `true` / `nvidia-smi` | GPU equivalent |
+| `npuMonitor.shareBackend` | `true` | Reuse one sampling backend for all windows on the host |
+| `npuMonitor.processes.top` | `8` | Rows kept per ranking; `0` skips reading `/proc/<pid>` entirely |
+| `npuMonitor.processes.log` | `false` | Print the top-process list to the output channel each refresh |
+| `npuMonitor.scope.mode` | `auto` | `auto` confines to the container budget when a cgroup limit exists, `host` always reports the machine, `container` forces cgroup accounting |
+| `npuMonitor.panel.chartHeight` | `72` | Default chart height in px (24–600); per-card drag overrides it, double-click restores it |
+| `npuMonitor.memory.chartScale` | `auto` | Memory trend axis: `auto` fits the observed band, `total` pins it to 0..MemTotal |
+
+Display settings (status bar items, alignment, panel card layout and heights, how many process rows to show) are per window; sampling settings (`refreshInterval`, providers, `processes.top`, `scope.mode`) belong to the backend and take effect through re-election.
 
 ## Commands
 
 - `Host Monitor: Open`
 - `Host Monitor: Refresh`
+- `Host Monitor: Print Top Processes` — one-off dump; `>` marks the CPU leader, `M` the memory leader
+- `Host Monitor: Reset Panel Card Layout`
 - `Host Monitor: Toggle verbose log`
 
 ## Development
@@ -61,7 +105,10 @@ Package with `npx @vscode/vsce package` (set a real `publisher` in `package.json
 
 - Device index in a container maps to the host, not necessarily to `0`.
 - Some older drivers do not print `HBM-Usage`; the card then shows what is available.
-- No per‑process NPU table and no on‑disk history yet (planned).
+- Process CPU% is percent of a single core, so a multi-threaded job can exceed 100%. Owners come from `/etc/passwd`; a process whose `status` file you may not read shows `?`.
+- The process list is host-wide unless the cgroup is confined, in which case it is the container's own pids — there is no per‑process NPU/GPU attribution and no on‑disk history yet (planned).
+- `scope.mode = "container"` on a host that has no readable `cpu.stat` / `memory.current` for our slice falls back to host figures, because there is nothing to attribute usage to.
+- Hosts with `lxcfs` or a fully namespaced `/proc` already report container numbers by themselves; the cgroup path is then only used for the budget, not the counters.
 
 ## License
 

@@ -1,9 +1,21 @@
-import { Snapshot, HistoryPoint } from './types';
+import { Snapshot, HistoryPoint, ProcSample } from './types';
 import { Ring } from './ring';
 import { CpuRaw, cpuUsagePct, indexById, readCpuRaw } from '../collectors/cpu';
 import { readMemory } from '../collectors/memory';
 import { computeNet, NetRawEntry, readNetRaw } from '../collectors/net';
 import { computeDisk, DiskRawEntry, readDiskRaw } from '../collectors/disk';
+import { indexProcesses, readProcRaw, topProcesses, UserNames } from '../collectors/process';
+import {
+  CGroupInfo,
+  cgroupCpuPct,
+  cgroupIoRates,
+  cgroupThrottlePct,
+  containerMemory,
+  emptyCGroup,
+  inContainer,
+  readCGroup,
+  resolveScope,
+} from '../collectors/cgroup';
 import { AcceleratorProvider, AcceleratorStatus, meanUtil } from '../accelerators/types';
 import { AscendProvider } from '../accelerators/npuProvider';
 import { NvidiaProvider } from '../accelerators/gpuProvider';
@@ -15,6 +27,10 @@ export interface SamplerOptions {
   npuCommand: string;
   gpuEnabled: boolean;
   gpuCommand: string;
+  /** Rows kept per ranking for the process list; 0 skips /proc/<pid> reads. */
+  processTop: number;
+  /** Whose resources to report: the container budget or the whole host. */
+  scopeMode: 'auto' | 'host' | 'container';
 }
 
 /**
@@ -28,8 +44,13 @@ export class Sampler {
   private prevCpu: CpuRaw | null = null;
   private prevNet: Map<string, NetRawEntry> | null = null;
   private prevDisk: Map<string, DiskRawEntry> | null = null;
+  private prevProcs: Map<number, ProcSample> = new Map();
+  private prevCgroup: CGroupInfo | null = null;
+  private readonly procUsers = new UserNames();
   private prevTs = 0;
   private running = false;
+  /** Whether we run inside a container: stable for the life of the process. */
+  private readonly containerHint = inContainer();
 
   private readonly providers: AcceleratorProvider[] = [];
   private readonly lastAccel = new Map<string, AcceleratorStatus>();
@@ -77,8 +98,26 @@ export class Sampler {
 
       const cpuRaw = readCpuRaw();
       const mem = readMemory();
+      mem.origin = 'meminfo';
       const netRaw = readNetRaw();
       const diskRaw = readDiskRaw();
+
+      // Whose resources are we allowed to report? Read-only cgroup files, all of
+      // them best effort: a container may hide or remap any of this, which must
+      // degrade to host-wide numbers rather than to an error.
+      const cg = this.opts.scopeMode === 'host' ? emptyCGroup() : readCGroup();
+      const hostCores = cpuRaw.cores.length;
+      const scope = resolveScope(cg, hostCores, mem.total, {
+        mode: this.opts.scopeMode,
+        containerHint: this.containerHint,
+      });
+
+      // Only touch /proc/<pid> when someone actually wants the list; this is the
+      // most expensive part of a tick, so the shared backend reads it once. A
+      // confined cgroup additionally narrows the walk to its own pids, which is
+      // both honest and far cheaper than scanning the host.
+      const pids = scope.confined && cg.procs ? new Set(cg.procs) : null;
+      const procRaw = this.opts.processTop > 0 ? readProcRaw(pids) : [];
 
       // Refresh accelerators at most once per tick, never concurrently.
       if (this.providers.length && now - this.lastAccelAt >= Math.max(1000, this.opts.refreshIntervalSec * 1000)) {
@@ -86,45 +125,111 @@ export class Sampler {
         this.lastAccelAt = now;
       }
 
-      let usage = 0;
-      const perCore: number[] = [];
+      // Host-wide CPU figures are always computed: they are the fallback when a
+      // cgroup has no readable counter, and the reference line a container view
+      // needs to show so nobody mistakes the two for each other.
+      let hostUsage = 0;
+      const hostPerCore: number[] = [];
       if (this.prevCpu && dt > 0) {
         if (cpuRaw.aggregate && this.prevCpu.aggregate) {
-          usage = cpuUsagePct(this.prevCpu.aggregate, cpuRaw.aggregate);
+          hostUsage = cpuUsagePct(this.prevCpu.aggregate, cpuRaw.aggregate);
         }
         const prevCores = indexById(this.prevCpu.cores);
         for (const c of cpuRaw.cores) {
           const p = prevCores.get(c.id);
-          perCore.push(p ? cpuUsagePct(p, c) : 0);
+          hostPerCore.push(p ? cpuUsagePct(p, c) : 0);
         }
       } else {
-        perCore.length = cpuRaw.cores.length;
+        hostPerCore.length = cpuRaw.cores.length;
+      }
+
+      let usage = hostUsage;
+      let perCore = hostPerCore;
+      let perCoreIds: number[] | undefined;
+      let cgroupScoped = false;
+      if (scope.confined) {
+        // /proc/stat aggregates every core of the machine, so a container must
+        // use its own cumulative CPU time instead: 100% = the whole quota burnt.
+        const cgPct = cgroupCpuPct(this.prevCgroup?.cpuUsageUsec ?? null, cg.cpuUsageUsec, dt, scope.cores);
+        if (cgPct !== null) {
+          usage = cgPct;
+          cgroupScoped = true;
+        }
+        if (scope.cpuSet) {
+          // A cpuset names real cores, so the per-core strip stays meaningful.
+          perCoreIds = scope.cpuSet;
+          perCore = scope.cpuSet.map((i) => hostPerCore[i] ?? 0);
+        } else {
+          // A quota says nothing about *which* cores ran: no strip.
+          perCore = [];
+        }
       }
 
       const net = computeNet(this.prevNet, netRaw, dt);
-      const disk = computeDisk(this.prevDisk, diskRaw, dt);
+      const diskDevices = computeDisk(this.prevDisk, diskRaw, dt);
       const physical = net.filter((n) => n.physical);
+      const cgroupMemory = containerMemory(cg, scope);
+      const memory = cgroupMemory ?? mem;
+      if (cgroupMemory) {
+        cgroupMemory.origin = 'cgroup';
+      }
+
+      // Disk I/O charged to this cgroup only. A container whose cgroup has no io
+      // accounting (the io controllers simply are not delegated in many images
+      // and slices) shows nothing at all: /proc/diskstats describes the whole
+      // machine, and labelling that as ours would be a different lie.
+      let readRate: number | null = diskDevices.reduce((a, d) => a + d.readRate, 0);
+      let writeRate: number | null = diskDevices.reduce((a, d) => a + d.writeRate, 0);
+      let devices = diskDevices;
+      if (scope.confined) {
+        const io = cgroupIoRates(this.prevCgroup, cg, dt);
+        readRate = io ? io.read : null;
+        writeRate = io ? io.written : null;
+        devices = []; // io.stat gives one aggregate per device class, not diskstats names
+      }
+
+      const processes =
+        this.opts.processTop > 0 && dt > 0
+          ? topProcesses(this.prevProcs, procRaw, { limit: this.opts.processTop, memTotal: memory.total, dt }, this.procUsers)
+          : [];
+
+      if (scope.confined) {
+        scope.throttlePct = cgroupThrottlePct(
+          this.prevCgroup?.cpuThrottledUsec ?? null,
+          cg.cpuThrottledUsec,
+          dt,
+        );
+        scope.host = { cpuUsage: hostUsage, memUsed: mem.used, memTotal: mem.total };
+      }
 
       const snap: Snapshot = {
         ts: now,
-        cpu: { cores: cpuRaw.cores.length, usage, perCore, load: cpuRaw.load },
-        memory: mem,
+        cpu: {
+          cores: scope.confined ? scope.cores : hostCores,
+          usage,
+          perCore,
+          perCoreIds,
+          load: cpuRaw.load,
+          hostCores,
+          cgroupScoped,
+        },
+        memory,
         net: {
           rxRate: physical.reduce((a, n) => a + n.rxRate, 0),
           txRate: physical.reduce((a, n) => a + n.txRate, 0),
           interfaces: net,
         },
-        disk: {
-          readRate: disk.reduce((a, d) => a + d.readRate, 0),
-          writeRate: disk.reduce((a, d) => a + d.writeRate, 0),
-          devices: disk,
-        },
+        disk: { readRate, writeRate, devices },
         accelerators: this.providers.map((p) => this.lastAccel.get(p.kind) ?? { kind: p.kind, label: p.label, available: false, reason: 'not sampled yet', cards: [] }),
+        processes,
+        scope,
       };
 
       this.prevCpu = cpuRaw;
       this.prevNet = netRaw;
       this.prevDisk = diskRaw;
+      this.prevCgroup = cg;
+      this.prevProcs = this.opts.processTop > 0 ? indexProcesses(procRaw) : new Map();
       this.prevTs = now;
 
       if (dt > 0) {
@@ -162,8 +267,8 @@ export class Sampler {
       gpu: this.accelUtil(s, 'gpu'),
       netRx: s.net.rxRate,
       netTx: s.net.txRate,
-      diskRead: s.disk.readRate,
-      diskWrite: s.disk.writeRate,
+      diskRead: s.disk.readRate ?? -1, // -1: nothing attributable, same as npu/gpu
+      diskWrite: s.disk.writeRate ?? -1,
     };
   }
 }

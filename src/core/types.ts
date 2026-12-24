@@ -4,14 +4,20 @@
 import { AcceleratorStatus } from '../accelerators/types';
 
 export interface CpuMetrics {
-  /** Number of logical cores. */
+  /** Number of logical cores in scope (the cgroup budget when confined). */
   cores: number;
-  /** Overall utilisation, 0..100, between two samples. */
+  /** Overall utilisation, 0..100, between two samples, relative to `cores`. */
   usage: number;
-  /** Per-core utilisation, 0..100. */
+  /** Per-core utilisation, 0..100. Empty for a quota-only container. */
   perCore: number[];
-  /** Load average 1 / 5 / 15 minutes. */
+  /** Host core ids `perCore` refers to, when they are not 0..n-1. */
+  perCoreIds?: number[];
+  /** Load average 1 / 5 / 15 minutes. Not namespaced: always a host figure. */
   load: [number, number, number];
+  /** Logical cores the machine really has, for the "of N cores" label. */
+  hostCores: number;
+  /** True when `usage` came from cgroup accounting rather than /proc/stat. */
+  cgroupScoped?: boolean;
 }
 
 export interface MemoryMetrics {
@@ -22,6 +28,8 @@ export interface MemoryMetrics {
   buffers: number;
   swapTotal: number;
   swapUsed: number;
+  /** Where the numbers came from: host meminfo or the own cgroup budget. */
+  origin?: 'meminfo' | 'cgroup';
 }
 
 export interface NetInterface {
@@ -48,9 +56,29 @@ export interface DiskDevice {
 }
 
 export interface DiskMetrics {
-  readRate: number;   // bytes per second, whole disks only
-  writeRate: number;
+  /**
+   * bytes per second, whole disks only. Null when we are confined to a cgroup
+   * that has no io accounting of its own: the host's diskstats are then not
+   * ours to report, so nothing is shown instead of a wrong number.
+   */
+  readRate: number | null;
+  writeRate: number | null;
   devices: DiskDevice[];
+}
+
+/**
+ * One process: cumulative counters straight from /proc/<pid>/stat plus the
+ * derived figures filled in while ranking. `cpuPct` is percent of a single
+ * core (htop convention), `memPct` the share of MemTotal.
+ */
+export interface ProcSample {
+  pid: number;
+  name: string;
+  cpuTicks: number;   // utime + stime, cumulative
+  rss: number;        // bytes
+  cpuPct?: number;
+  memPct?: number;
+  user?: string;
 }
 
 export interface NpuCard {
@@ -74,6 +102,35 @@ export interface NpuStatus {
   cards: NpuCard[];
 }
 
+/**
+ * Whose resources the snapshot actually describes. Inside a container the
+ * kernel still reports host-wide /proc, so any figure reshaped by a cgroup
+ * limit must be labelled or it reads as a bug.
+ */
+export interface ResourceScope {
+  confined: boolean;
+  kind: 'container' | 'host';
+  cgroupVersion: 1 | 2 | 0;
+  path: string;
+  /** Logical cores this process may really use, fractional for a CPU quota. */
+  cores: number;
+  hostCores: number;
+  /** Effective memory budget, null when unbounded. */
+  memLimit: number | null;
+  hostMemTotal: number;
+  cpuSet: number[] | null;
+  cpuQuota: number | null;
+  /** Processes inside this cgroup, null when unreadable. */
+  procs: number | null;
+  /** True when disk I/O is charged to the cgroup rather than the whole host. */
+  ioScoped: boolean;
+  /** Share of the interval spent throttled, 0..100; null when unknown. */
+  throttlePct?: number | null;
+  /** Host-wide figures, kept so a confined view can still reference them. */
+  host?: { cpuUsage: number; memUsed: number; memTotal: number };
+  detail: string;
+}
+
 export interface Snapshot {
   ts: number;                 // epoch millis
   cpu: CpuMetrics;
@@ -81,6 +138,8 @@ export interface Snapshot {
   net: NetMetrics;
   disk: DiskMetrics;
   accelerators: AcceleratorStatus[];  // NPU / GPU / ... each a strategy result
+  processes: ProcSample[];    // top-N by CPU and by memory over the interval
+  scope: ResourceScope;
 }
 
 /** A single scalar history used by the panel sparklines. */
@@ -98,6 +157,6 @@ export interface HistoryPoint {
   gpu: number;        // mean GPU util %, -1 if none
   netRx: number;
   netTx: number;
-  diskRead: number;
+  diskRead: number;   // -1 when nothing is attributable to us
   diskWrite: number;
 }
