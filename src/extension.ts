@@ -13,12 +13,14 @@ interface Settings {
   historyPoints: number;
   npuEnabled: boolean;
   npuCommand: string;
+  gpuEnabled: boolean;
+  gpuCommand: string;
 }
 
 function readSettings(): Settings {
   const c = vscode.workspace.getConfiguration(NS);
   const items = (c.get<string[]>('statusBar.items') || []).filter(
-    (i): i is ItemKind => ['npu', 'cpu', 'memory', 'temp', 'net', 'disk'].includes(i),
+    (i): i is ItemKind => ['npu', 'gpu', 'cpu', 'memory', 'temp', 'net', 'disk'].includes(i),
   );
   return {
     refreshInterval: clamp(c.get<number>('refreshInterval', 2), 0.5, 60),
@@ -27,6 +29,8 @@ function readSettings(): Settings {
     historyPoints: clampInt(c.get<number>('history.points', 180), 0, 100000),
     npuEnabled: c.get<boolean>('npu.enabled', true),
     npuCommand: c.get<string>('npu.command', 'npu-smi') || 'npu-smi',
+    gpuEnabled: c.get<boolean>('gpu.enabled', true),
+    gpuCommand: c.get<string>('gpu.command', 'nvidia-smi') || 'nvidia-smi',
   };
 }
 
@@ -78,7 +82,9 @@ export function activate(context: vscode.ExtensionContext): void {
         next.refreshInterval !== s.refreshInterval ||
         next.historyPoints !== s.historyPoints ||
         next.npuEnabled !== s.npuEnabled ||
-        next.npuCommand !== s.npuCommand;
+        next.npuCommand !== s.npuCommand ||
+        next.gpuEnabled !== s.gpuEnabled ||
+        next.gpuCommand !== s.gpuCommand;
       s = next;
       statusBar?.applyConfig(s.items, s.alignLeft);
       if (needsRestart) {
@@ -101,6 +107,8 @@ function startSampler(s: Settings): void {
       historyPoints: s.historyPoints,
       npuEnabled: s.npuEnabled,
       npuCommand: s.npuCommand,
+      gpuEnabled: s.gpuEnabled,
+      gpuCommand: s.gpuCommand,
     },
     (snap) => {
       lastSnapshot = snap;
@@ -115,8 +123,8 @@ function push(snap: Snapshot): void {
     statusBar?.update(snap);
     panel?.update({ snapshot: snap, history: sampler?.history.all() ?? [] });
     if (verbose && output) {
-      const n = snap.npu.available ? `${snap.npu.cards.length} cards` : `unavailable: ${snap.npu.reason ?? ''}`;
-      output.appendLine(`cpu=${snap.cpu.usage.toFixed(0)}% mem=${snap.memory.used} npu=${n}`);
+      const acc = snap.accelerators.map((a) => `${a.kind}=${a.available ? `${a.cards.length} cards` : 'n/a'}`).join(' ');
+      output.appendLine(`cpu=${snap.cpu.usage.toFixed(0)}% mem=${snap.memory.used} ${acc}`);
     }
   } catch (err) {
     output?.appendLine(`render error: ${String(err)}`);

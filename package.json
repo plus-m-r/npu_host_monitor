@@ -1,8 +1,8 @@
 {
   "name": "npu-monitor",
   "displayName": "NPU Host Monitor",
-  "description": "Monitor Ascend NPU, CPU, memory, network and disks of the host VS Code runs on — status bar + a lightweight panel. Pure TypeScript, reads /proc and /sys, parses npu-smi.",
-  "version": "0.1.0",
+  "description": "Monitor NVIDIA GPU, Ascend NPU, CPU, memory, network and disks of the host VS Code runs on — status bar + a lightweight panel. Pure TypeScript, reads /proc and /sys, parses nvidia-smi and npu-smi.",
+  "version": "0.2.0",
   "publisher": "plusml",
   "repository": {
     "type": "git",
@@ -69,6 +69,7 @@
             "type": "string",
             "enum": [
               "npu",
+              "gpu",
               "cpu",
               "memory",
               "temp",
@@ -77,6 +78,7 @@
             ]
           },
           "default": [
+            "gpu",
             "npu",
             "cpu",
             "memory"
@@ -108,6 +110,16 @@
           "type": "string",
           "default": "npu-smi",
           "description": "Path or name of the npu-smi executable."
+        },
+        "npuMonitor.gpu.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Collect NVIDIA GPU metrics via nvidia-smi."
+        },
+        "npuMonitor.gpu.command": {
+          "type": "string",
+          "default": "nvidia-smi",
+          "description": "Path or name of the nvidia-smi executable."
         }
       }
     }

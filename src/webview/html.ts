@@ -22,6 +22,9 @@ body {
 h1 { font-size: 1.15rem; font-weight: 600; margin: 0 0 4px; }
 .sub { color: var(--vscode-descriptionForeground); font-size: .8rem; margin-bottom: 16px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+.accels { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; margin-bottom: 14px; }
+.accel table { font-size: .8rem; }
+.accel .empty { padding: 6px 0; }
 .card {
   border: 1px solid var(--vscode-panel-border);
   border-radius: 8px; padding: 14px;
@@ -72,25 +75,27 @@ const JS = `
 
   function bar(p){ return '<div class="bar"><i style="width:'+Math.min(100,Math.max(0,p))+'%;background:'+fillColor(p)+'"></i></div>'; }
 
-  function renderNpu(s){
-    const n=s.npu;
-    if(!n || !n.available || !n.cards || !n.cards.length){
-      return '<div class="empty muted">'+ (n&&n.reason ? escapeHtml(n.reason) : 'NPU unavailable') +'</div>';
+  function renderAccelCard(a){
+    var head='<h2>'+escapeHtml(a.label)+'</h2>';
+    if(!a.available || !a.cards || !a.cards.length){
+      return '<div class="card accel"><div class="muted empty">'+escapeHtml(a.reason||('No '+a.label))+'</div></div>';
     }
-    let rows='';
-    for(const c of n.cards){
-      const hb = c.hbmTotal? (c.hbmUsed/c.hbmTotal*100):0;
+    var isNpu=a.kind==='npu';
+    var cols='<th>Dev</th><th>Name</th>'+(isNpu?'<th>Health</th>':'')+'<th>Util</th><th>Memory</th><th>Temp</th><th>Power</th>';
+    var rows='';
+    for(const c of a.cards){
+      const mp=c.memTotal?(c.memUsed/c.memTotal*100):0;
       const health=(c.health||'').toLowerCase();
-      const hc = health==='ok'?'ok':(health===''?'':(health==='warning'?'warn':'crit'));
-      rows += '<tr><td>NPU'+c.id+'</td><td>'+escapeHtml(c.name||'')+'</td>'
-        +'<td class="'+hc+'">'+escapeHtml(c.health||'—')+'</td>'
-        +'<td>'+(c.aiCorePct!=null?pct(c.aiCorePct):'—')+'</td>'
-        +'<td>'+(c.hbmUsed!=null?bytes(c.hbmUsed)+' / '+bytes(c.hbmTotal):'—')+'</td>'
+      const hc=health==='ok'?'ok':(health==='warning'?'warn':(health==='critical'?'crit':''));
+      rows+='<tr><td>'+escapeHtml(a.kind)+c.id+'</td><td>'+escapeHtml(c.name||'')+'</td>';
+      if(isNpu){ rows+='<td class="'+hc+'">'+escapeHtml(c.health||'—')+'</td>'; }
+      rows+='<td>'+(c.utilPct!=null?pct(c.utilPct):'—')+'</td>'
+        +'<td>'+(c.memUsed!=null?bytes(c.memUsed)+' / '+bytes(c.memTotal):'—')+'</td>'
         +'<td>'+(c.tempC!=null?c.tempC+'°C':'—')+'</td>'
         +'<td>'+(c.powerW!=null?c.powerW+'W':'—')+'</td></tr>';
-      rows += '<tr><td colspan="7">'+bar(hb)+'</td></tr>';
+      rows+='<tr><td colspan="'+(isNpu?7:6)+'">'+bar(mp)+'</td></tr>';
     }
-    return '<table><thead><tr><th>Dev</th><th>Name</th><th>Health</th><th>AICore</th><th>HBM</th><th>Temp</th><th>Power</th></tr></thead><tbody>'+rows+'</tbody></table>';
+    return '<div class="card accel">'+head+'<table><thead><tr>'+cols+'</tr></thead><tbody>'+rows+'</tbody></table></div>';
   }
 
   function renderCpu(s){
@@ -132,7 +137,10 @@ const JS = `
   function render(data){
     const s=data.snapshot, h=data.history;
     const memP = s.memory.total?(s.memory.used/s.memory.total*100):0;
-    document.getElementById('npu').innerHTML=renderNpu(s);
+    const accels=s.accelerators||[];
+    document.getElementById('accels').innerHTML=accels.length
+      ? accels.map(renderAccelCard).join('')
+      : '<div class="card accel"><div class="muted empty">No accelerator providers enabled</div></div>';
     document.getElementById('cpu').innerHTML=renderCpu(s);
     document.getElementById('cpuSpark').innerHTML=spark(h.map(x=>x.cpu),100);
     document.getElementById('mem').innerHTML=renderMem(s);
@@ -161,8 +169,8 @@ export function renderHtml(webview: vscode.Webview, extensionUri: vscode.Uri, cs
 <body>
   <h1>Host Monitor</h1>
   <div class="sub">Reading /proc and /sys on the host this VS Code window runs on. <span id="stamp"></span></div>
+  <div class="accels" id="accels"></div>
   <div class="grid">
-    <div class="card"><h2>Ascend NPU</h2><div id="npu"></div></div>
     <div class="card"><h2>CPU</h2><div id="cpu"></div><div id="cpuSpark"></div></div>
     <div class="card" id="memCard"><h2>Memory</h2><div id="mem"></div><div id="memSpark"></div></div>
     <div class="card"><h2>Network &amp; Disk</h2><div id="io"></div></div>

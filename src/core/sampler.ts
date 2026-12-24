@@ -4,20 +4,24 @@ import { CpuRaw, cpuUsagePct, indexById, readCpuRaw } from '../collectors/cpu';
 import { readMemory } from '../collectors/memory';
 import { computeNet, NetRawEntry, readNetRaw } from '../collectors/net';
 import { computeDisk, DiskRawEntry, readDiskRaw } from '../collectors/disk';
-import { meanAiCore } from '../npu/parser';
-import { NpuSmi } from '../npu/smi';
+import { AcceleratorProvider, AcceleratorStatus, meanUtil } from '../accelerators/types';
+import { AscendProvider } from '../accelerators/npuProvider';
+import { NvidiaProvider } from '../accelerators/gpuProvider';
 
 export interface SamplerOptions {
   refreshIntervalSec: number;
   historyPoints: number;
   npuEnabled: boolean;
   npuCommand: string;
+  gpuEnabled: boolean;
+  gpuCommand: string;
 }
 
 /**
- * Drives the collectors on a timer and emits snapshots. Reads are synchronous
- * against /proc and /sys; only npu-smi is asynchronous. The first tick seeds
- * the cumulative counters, so rates become meaningful from the second tick.
+ * Facade over all collectors. Reads /proc and /sys synchronously; accelerators
+ * (NPU/GPU) run their CLI asynchronously through the AcceleratorProvider
+ * strategy. The first tick seeds cumulative counters, so rates are meaningful
+ * from the second tick.
  */
 export class Sampler {
   private timer?: NodeJS.Timeout;
@@ -25,25 +29,29 @@ export class Sampler {
   private prevNet: Map<string, NetRawEntry> | null = null;
   private prevDisk: Map<string, DiskRawEntry> | null = null;
   private prevTs = 0;
-  private npu?: NpuSmi;
-  private lastNpu: Snapshot['npu'] = { available: false, reason: 'not sampled yet', cards: [] };
-  private lastNpuAt = 0;
   private running = false;
+
+  private readonly providers: AcceleratorProvider[] = [];
+  private readonly lastAccel = new Map<string, AcceleratorStatus>();
+  private lastAccelAt = 0;
 
   readonly history: Ring;
 
   constructor(private opts: SamplerOptions, private onUpdate: (s: Snapshot) => void) {
     this.history = new Ring(opts.historyPoints);
+    const timeoutMs = Math.max(1500, opts.refreshIntervalSec * 1000);
     if (opts.npuEnabled) {
-      this.npu = new NpuSmi({ command: opts.npuCommand, timeoutMs: Math.max(1500, opts.refreshIntervalSec * 1000) });
+      this.providers.push(new AscendProvider({ command: opts.npuCommand, timeoutMs }));
+    }
+    if (opts.gpuEnabled) {
+      this.providers.push(new NvidiaProvider({ command: opts.gpuCommand, timeoutMs }));
     }
   }
 
   start(): void {
     this.stop();
     const ms = Math.max(500, this.opts.refreshIntervalSec * 1000);
-    // Prime once immediately, then on the interval.
-    this.tick().catch(() => { /* never let a rejection kill the loop */ });
+    this.tick().catch(() => undefined);
     this.timer = setInterval(() => { this.tick().catch(() => undefined); }, ms);
   }
 
@@ -54,14 +62,13 @@ export class Sampler {
     }
   }
 
-  /** Force a refresh (used by the Refresh command). */
   async refreshNow(): Promise<void> {
     await this.tick();
   }
 
   private async tick(): Promise<void> {
     if (this.running) {
-      return; // overlap guard when npu-smi is slow
+      return; // overlap guard when a CLI is slow
     }
     this.running = true;
     try {
@@ -73,14 +80,10 @@ export class Sampler {
       const netRaw = readNetRaw();
       const diskRaw = readDiskRaw();
 
-      // NPU: sample at most once per tick, but never spawn concurrently.
-      if (this.npu && (!this.lastNpuAt || now - this.lastNpuAt >= Math.max(1000, this.opts.refreshIntervalSec * 1000))) {
-        try {
-          this.lastNpu = await this.npu.collect();
-        } catch {
-          this.lastNpu = { available: false, reason: 'npu-smi error', cards: [] };
-        }
-        this.lastNpuAt = now;
+      // Refresh accelerators at most once per tick, never concurrently.
+      if (this.providers.length && now - this.lastAccelAt >= Math.max(1000, this.opts.refreshIntervalSec * 1000)) {
+        await this.sampleAccelerators();
+        this.lastAccelAt = now;
       }
 
       let usage = 0;
@@ -116,7 +119,7 @@ export class Sampler {
           writeRate: disk.reduce((a, d) => a + d.writeRate, 0),
           devices: disk,
         },
-        npu: this.lastNpu,
+        accelerators: this.providers.map((p) => this.lastAccel.get(p.kind) ?? { kind: p.kind, label: p.label, available: false, reason: 'not sampled yet', cards: [] }),
       };
 
       this.prevCpu = cpuRaw;
@@ -133,12 +136,30 @@ export class Sampler {
     }
   }
 
+  private async sampleAccelerators(): Promise<void> {
+    await Promise.all(
+      this.providers.map(async (p) => {
+        try {
+          this.lastAccel.set(p.kind, await p.collect());
+        } catch {
+          this.lastAccel.set(p.kind, { kind: p.kind, label: p.label, available: false, reason: `${p.label} error`, cards: [] });
+        }
+      }),
+    );
+  }
+
+  private accelUtil(s: Snapshot, kind: string): number {
+    const a = s.accelerators.find((x) => x.kind === kind);
+    return a && a.available ? meanUtil(a.cards) : -1;
+  }
+
   private toPoint(s: Snapshot): HistoryPoint {
     return {
       ts: s.ts,
       cpu: s.cpu.usage,
       memory: s.memory.used,
-      npu: meanAiCore(s.npu.cards),
+      npu: this.accelUtil(s, 'npu'),
+      gpu: this.accelUtil(s, 'gpu'),
       netRx: s.net.rxRate,
       netTx: s.net.txRate,
       diskRead: s.disk.readRate,

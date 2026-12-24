@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import { Snapshot } from '../core/types';
-import { meanAiCore } from '../npu/parser';
+import { AcceleratorStatus, meanUtil, maxTemp } from '../accelerators/types';
 import { bytes, one, pct, rate } from './format';
 
-export type ItemKind = 'npu' | 'cpu' | 'memory' | 'temp' | 'net' | 'disk';
+export type ItemKind = 'npu' | 'gpu' | 'cpu' | 'memory' | 'temp' | 'net' | 'disk';
 
 interface Entry {
   kind: ItemKind;
@@ -12,6 +12,7 @@ interface Entry {
 
 const LABEL: Record<ItemKind, string> = {
   npu: 'NPU',
+  gpu: 'GPU',
   cpu: 'CPU',
   memory: 'MEM',
   temp: 'TEMP',
@@ -74,23 +75,17 @@ export class StatusBar {
           tooltip: `Memory ${bytes(s.memory.used)} / ${bytes(s.memory.total)} · swap ${bytes(s.memory.swapUsed)}`,
         };
       }
-      case 'npu': {
-        if (!s.npu.available || s.npu.cards.length === 0) {
-          return null;
-        }
-        const mean = meanAiCore(s.npu.cards);
-        return {
-          text: `$(cpu) NPU ${mean < 0 ? '—' : pct(mean)}`,
-          tooltip: s.npu.cards.map((c) => `NPU${c.id} ${c.name ?? ''} ${c.aiCorePct !== undefined ? pct(c.aiCorePct) : '—'}`).join('\n'),
-        };
-      }
+      case 'npu':
+        return this.renderAccel(s.accelerators.find((a) => a.kind === 'npu'), 'NPU');
+      case 'gpu':
+        return this.renderAccel(s.accelerators.find((a) => a.kind === 'gpu'), 'GPU');
       case 'temp': {
-        const temps = s.npu.cards.map((c) => c.tempC).filter((t): t is number => typeof t === 'number');
-        if (temps.length === 0) {
+        const all = s.accelerators.filter((a) => a.available).flatMap((a) => a.cards);
+        const t = maxTemp(all);
+        if (t < 0) {
           return null;
         }
-        const max = Math.max(...temps);
-        return { text: `$(device-vm) ${max}°C`, tooltip: `Highest NPU temperature: ${max}°C` };
+        return { text: `$(device-vm) ${t}°C`, tooltip: `Highest accelerator temperature: ${t}°C` };
       }
       case 'net':
         return {
@@ -105,6 +100,17 @@ export class StatusBar {
       default:
         return null;
     }
+  }
+
+  private renderAccel(a: AcceleratorStatus | undefined, tag: string): { text: string; tooltip?: string } | null {
+    if (!a || !a.available || a.cards.length === 0) {
+      return null;
+    }
+    const mean = meanUtil(a.cards);
+    return {
+      text: `$(cpu) ${tag} ${mean < 0 ? '—' : pct(mean)}`,
+      tooltip: a.cards.map((c) => `${tag}${c.id} ${c.name ?? ''} ${c.utilPct !== undefined ? pct(c.utilPct) : '—'}`).join('\n'),
+    };
   }
 
   dispose(): void {

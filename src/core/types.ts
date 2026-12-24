@@ -1,6 +1,8 @@
 // Core data model. This module knows nothing about VS Code or the OS:
 // collectors fill these structures, the UI only reads them.
 
+import { AcceleratorStatus } from '../accelerators/types';
+
 export interface CpuMetrics {
   /** Number of logical cores. */
   cores: number;
@@ -78,7 +80,7 @@ export interface Snapshot {
   memory: MemoryMetrics;
   net: NetMetrics;
   disk: DiskMetrics;
-  npu: NpuStatus;
+  accelerators: AcceleratorStatus[];  // NPU / GPU / ... each a strategy result
 }
 
 /** A single scalar history used by the panel sparklines. */
@@ -92,7 +94,8 @@ export interface HistoryPoint {
   ts: number;
   cpu: number;
   memory: number;     // used bytes
-  npu: number;        // mean AICore % across cards, -1 if no NPU
+  npu: number;        // mean NPU util %, -1 if none
+  gpu: number;        // mean GPU util %, -1 if none
   netRx: number;
   netTx: number;
   diskRead: number;

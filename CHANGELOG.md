@@ -2,6 +2,15 @@
 
 All notable changes to this extension are documented here.
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- **NVIDIA GPU support** via `nvidia-smi` (CSV query interface, robust to driver/version differences): per-GPU utilization, memory used/total, temperature, power.
+- Pluggable accelerator layer (Strategy + Template Method): Ascend NPU and NVIDIA GPU share one `AcceleratorProvider` contract; the sampler and UI no longer special-case a vendor.
+- Flexible, data-driven panel layout: one card is rendered per available accelerator, so NPU and GPU coexist and new vendors need no UI change.
+- Settings `npuMonitor.gpu.enabled` and `npuMonitor.gpu.command`; status bar gains a `gpu` item and `temp` now spans all accelerators.
+- Graceful degradation when `nvidia-smi` is absent, independent of NPU.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
