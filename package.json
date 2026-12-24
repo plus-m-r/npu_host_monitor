@@ -4,6 +4,10 @@
   "description": "Monitor Ascend NPU, CPU, memory, network and disks of the host VS Code runs on — status bar + a lightweight panel. Pure TypeScript, reads /proc and /sys, parses npu-smi.",
   "version": "0.1.0",
   "publisher": "your-publisher",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/plus-m-r/npu_host_monitor.git"
+  },
   "license": "LicenseRef-MITNC-1.0",
   "icon": "media/icon.png",
   "galleryCategory": "Other",
