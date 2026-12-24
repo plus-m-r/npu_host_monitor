@@ -2,6 +2,13 @@
 
 All notable changes to this extension are documented here.
 
+## [0.2.1] - 2026-12-24
+
+### Changed
+- Panel usage metrics now use net-style sparkline curves instead of progress bars (CPU, memory, and per-accelerator utilisation).
+- Kept the multi-core per-core grid on the CPU card.
+- Memory card now lists cache / buffers / free / swap as text rows under its curve.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

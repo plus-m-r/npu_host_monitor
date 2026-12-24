@@ -75,7 +75,7 @@ const JS = `
 
   function bar(p){ return '<div class="bar"><i style="width:'+Math.min(100,Math.max(0,p))+'%;background:'+fillColor(p)+'"></i></div>'; }
 
-  function renderAccelCard(a){
+  function renderAccelCard(a, utilSeries){
     var head='<h2>'+escapeHtml(a.label)+'</h2>';
     if(!a.available || !a.cards || !a.cards.length){
       return '<div class="card accel"><div class="muted empty">'+escapeHtml(a.reason||('No '+a.label))+'</div></div>';
@@ -84,7 +84,6 @@ const JS = `
     var cols='<th>Dev</th><th>Name</th>'+(isNpu?'<th>Health</th>':'')+'<th>Util</th><th>Memory</th><th>Temp</th><th>Power</th>';
     var rows='';
     for(const c of a.cards){
-      const mp=c.memTotal?(c.memUsed/c.memTotal*100):0;
       const health=(c.health||'').toLowerCase();
       const hc=health==='ok'?'ok':(health==='warning'?'warn':(health==='critical'?'crit':''));
       rows+='<tr><td>'+escapeHtml(a.kind)+c.id+'</td><td>'+escapeHtml(c.name||'')+'</td>';
@@ -93,9 +92,15 @@ const JS = `
         +'<td>'+(c.memUsed!=null?bytes(c.memUsed)+' / '+bytes(c.memTotal):'—')+'</td>'
         +'<td>'+(c.tempC!=null?c.tempC+'°C':'—')+'</td>'
         +'<td>'+(c.powerW!=null?c.powerW+'W':'—')+'</td></tr>';
-      rows+='<tr><td colspan="'+(isNpu?7:6)+'">'+bar(mp)+'</td></tr>';
     }
-    return '<div class="card accel">'+head+'<table><thead><tr>'+cols+'</tr></thead><tbody>'+rows+'</tbody></table></div>';
+    var curve=(utilSeries&&utilSeries.length>1)
+      ? '<div class="k" style="margin-top:8px">Util over time</div>'+spark(utilSeries,100)
+      : '';
+    return '<div class="card accel">'+head+'<table><thead><tr>'+cols+'</tr></thead><tbody>'+rows+'</tbody></table>'+curve+'</div>';
+  }
+
+  function accelSeries(h, kind){
+    return (h||[]).map(function(x){return x[kind];}).filter(function(v){return typeof v==='number' && v>=0;});
   }
 
   function renderCpu(s){
@@ -104,20 +109,16 @@ const JS = `
     let cells='';
     for(let i=0;i<cores.length;i++){ const v=cores[i]; cells+='<div class="core" title="core '+i+' '+pct(v)+'"><i style="height:'+Math.min(100,v)+'%;background:'+fillColor(v)+'"></i></div>'; }
     return '<div class="row"><span class="big">'+pct(c.usage)+'</span><span class="k">load '+c.load.map(x=>x.toFixed(2)).join(' / ')+'</span></div>'
-      + bar(c.usage)
       + (cells? '<div class="cores">'+cells+'</div>':'');
   }
 
   function renderMem(s){
     const m=s.memory;
-    const p=m.total?(m.used/m.total*100):0;
-    const sp=m.swapTotal?(m.swapUsed/m.swapTotal*100):0;
     return '<div class="row"><span class="big">'+bytes(m.used)+'</span><span class="k">of '+bytes(m.total)+'</span></div>'
-      + bar(p)
       + '<div class="row"><span class="k">cache</span><span>'+bytes(m.cache)+'</span></div>'
       + '<div class="row"><span class="k">buffers</span><span>'+bytes(m.buffers)+'</span></div>'
-      + '<div class="row"><span class="k">swap</span><span>'+bytes(m.swapUsed)+' / '+bytes(m.swapTotal)+'</span></div>'
-      + (m.swapTotal?bar(sp):'');
+      + '<div class="row"><span class="k">free</span><span>'+bytes(m.free)+'</span></div>'
+      + '<div class="row"><span class="k">swap</span><span>'+bytes(m.swapUsed)+' / '+bytes(m.swapTotal)+'</span></div>';
   }
 
   function renderIo(s,h){
@@ -139,7 +140,7 @@ const JS = `
     const memP = s.memory.total?(s.memory.used/s.memory.total*100):0;
     const accels=s.accelerators||[];
     document.getElementById('accels').innerHTML=accels.length
-      ? accels.map(renderAccelCard).join('')
+      ? accels.map(function(a){return renderAccelCard(a, accelSeries(h,a.kind));}).join('')
       : '<div class="card accel"><div class="muted empty">No accelerator providers enabled</div></div>';
     document.getElementById('cpu').innerHTML=renderCpu(s);
     document.getElementById('cpuSpark').innerHTML=spark(h.map(x=>x.cpu),100);
