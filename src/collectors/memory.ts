@@ -1,4 +1,4 @@
-import * as fs from 'fs';
+import { readText } from './asyncfs';
 import { MemoryMetrics } from '../core/types';
 
 const PROC_MEMINFO = '/proc/meminfo';
@@ -8,11 +8,9 @@ function kb(bytesValue: number): number {
   return bytesValue * 1024;
 }
 
-export function readMemory(): MemoryMetrics {
-  let text: string;
-  try {
-    text = fs.readFileSync(PROC_MEMINFO, 'utf8');
-  } catch {
+export async function readMemory(): Promise<MemoryMetrics> {
+  const text = await readText(PROC_MEMINFO);
+  if (text === null) {
     return { total: 0, used: 0, free: 0, cache: 0, buffers: 0, swapTotal: 0, swapUsed: 0 };
   }
   return parseMeminfo(text);

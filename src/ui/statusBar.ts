@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { Snapshot } from '../core/types';
-import { AcceleratorStatus, meanUtil, maxTemp } from '../accelerators/types';
+import { AcceleratorStatus, hasDevices, meanUtil, maxTemp } from '../accelerators/types';
 import { bytesSmart, one, pct, pct1, rate } from './format';
 
 export type ItemKind = 'npu' | 'gpu' | 'cpu' | 'memory' | 'temp' | 'net' | 'disk';
@@ -87,7 +87,7 @@ export class StatusBar {
       case 'gpu':
         return this.renderAccel(s.accelerators.find((a) => a.kind === 'gpu'), 'GPU');
       case 'temp': {
-        const all = s.accelerators.filter((a) => a.available).flatMap((a) => a.cards);
+        const all = s.accelerators.filter(hasDevices).flatMap((a) => a.cards);
         const t = maxTemp(all);
         if (t < 0) {
           return null;
@@ -114,7 +114,9 @@ export class StatusBar {
   }
 
   private renderAccel(a: AcceleratorStatus | undefined, tag: string): { text: string; tooltip?: string } | null {
-    if (!a || !a.available || a.cards.length === 0) {
+    // One rule everywhere: no device reported \u2192 the item is hidden entirely,
+    // never shown as "not found".
+    if (!hasDevices(a)) {
       return null;
     }
     const mean = meanUtil(a.cards);

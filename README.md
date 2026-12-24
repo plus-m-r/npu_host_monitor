@@ -10,13 +10,22 @@ Pure TypeScript. It reads `/proc` and `/sys` directly and parses `npu-smi`, so t
 
 - **Status bar**: NPU / CPU / memory / temperature / network / disk, any subset, in your order, left or right.
 - **Panel** (`Host Monitor: Open`, or click a status bar item): cards for NPU, CPU (per‑core), memory (htop‑style, cache not counted as used), network and disk, each with an in‑memory sparkline.
-- **Your layout, per window**: the panel toolbar toggles any card on/off and drag‑reorders them; the strip at the bottom of a card drags its charts taller or shorter (double‑click it to reset). The choice is stored in the window's workspace state — other windows and the shared backend keep their own.
+- **Your layout, per window**: the panel toolbar toggles any card on/off and drag‑reorders them; the strip at the bottom of a card drags its charts taller or shorter (double‑click it to reset). On a card with no curve — Top Processes — that same strip instead grows or shrinks how many rows are shown. The choice is stored in the window's workspace state — other windows and the shared backend keep their own.
 - **Container-aware scope**: when VS Code runs inside a container or a bounded slice, the numbers are the *container's* — its CPU quota (`0.75` core is a real budget here), its `cpuset`, its `memory.max` — not the machine's. See [Container vs. host scope](#container-vs-host-scope).
-- **Top processes**: `/proc/<pid>/stat` is ranked by CPU (delta of `utime+stime`, 100% = one core) and by memory (RSS), with PID, owner, name, CPU%, MEM% and RSS. Click the CPU / MEM header to re-sort; the backend keeps the union of both rankings so a quiet memory hog still shows up.
+- **Top processes**: `/proc/<pid>/stat` is ranked by CPU (delta of `utime+stime`, 100% = one core) and by memory (RSS). Click the CPU / MEM header to re-sort; the backend keeps the union of both rankings so a quiet memory hog still shows up. The columns are configurable — see [Configurable columns](#configurable-columns).
 - **Ascend NPU**: per‑card AICore %, HBM used/total, power, temperature and health, parsed from `npu-smi` in a version‑tolerant way.
 - **Graceful degradation**: no `npu-smi` / no device → that accelerator contributes **no card**; system metrics keep working.
 - **Many windows, one sampler**: several VS Code / Remote‑SSH windows on the same host share a single sampling backend over a local Unix socket, so `npu-smi` / `nvidia-smi` is run once per host instead of once per window. If the backend window closes, another takes over automatically. Toggle with `npuMonitor.shareBackend`.
 - **No telemetry**: everything stays on your host.
+
+## Configurable columns
+
+Both tables are driven by one registry (`src/columns.ts`), so which metrics you see — and, for the expensive ones, which you actually pay to collect — is yours to choose. Use the **`Host Monitor: Configure Columns…`** command or the `⚙ columns` chip in the panel toolbar; each column shows its cost and which device it applies to before you turn it on.
+
+- **Process columns**: `pid`, `user`, `name`, `state`, `cpu`, `mem`, `rss`, `vsize`, `ppid`, `threads`, `nice`, `etime` (AGE), `swap`, `ioR`, `ioW`, `cmdline`. Everything except user/swap (from `/proc/<pid>/status`), the disk counters (from `/proc/<pid>/io`) and cmdline comes out of the single `stat` line the walk already reads, so adding State / VIRT / PPID / THR / NI / AGE is **free of extra I/O**. The remaining files are read only for the ranked survivors, and only when a visible column asks for them.
+- **Accelerator columns**: `dev`, `name`, `health`, `util`, `aiCore`, `mem`, `memPct`, `hbm`, `sysMem`, `temp`, `power`, `plim`, `memUtil`, `enc`, `dec`, `fan`, `bus`. Vendor-only ones are tagged by kind — AICore / HBM / system-memory on Ascend NPU, power-cap / mem-util / encode / decode / fan on NVIDIA GPU — and are skipped automatically on the other. For NVIDIA the enabled set becomes **exactly** the `nvidia-smi --query-gpu` field list, so hiding a column really does reduce the CLI work.
+
+Adding a new metric is one entry in the registry plus, only if it needs a fresh file or query field, the collector code that fills it. Because column selection changes what the backend collects, editing either setting restarts the shared sampler.
 
 ## NPU metrics
 
@@ -75,6 +84,8 @@ Auto-fitted bands already make a slow drift visible, but a short trend window is
 | `npuMonitor.shareBackend` | `true` | Reuse one sampling backend for all windows on the host |
 | `npuMonitor.processes.top` | `8` | Rows kept per ranking; `0` skips reading `/proc/<pid>` entirely |
 | `npuMonitor.processes.log` | `false` | Print the top-process list to the output channel each refresh |
+| `npuMonitor.processes.columns` | `pid,user,name,cpu,mem,rss` | Ordered column ids for the top-process table (see [Configurable columns](#configurable-columns)) |
+| `npuMonitor.accelerators.columns` | `dev,name,health,util,mem,temp,power` | Ordered column ids for the NPU/GPU table; the enabled set drives the `nvidia-smi` query fields |
 | `npuMonitor.scope.mode` | `auto` | `auto` confines to the container budget when a cgroup limit exists, `host` always reports the machine, `container` forces cgroup accounting |
 | `npuMonitor.panel.chartHeight` | `72` | Default chart height in px (24–600); per-card drag overrides it, double-click restores it |
 | `npuMonitor.memory.chartScale` | `auto` | Memory trend axis: `auto` fits the observed band, `total` pins it to 0..MemTotal |
@@ -87,6 +98,7 @@ Display settings (status bar items, alignment, panel card layout and heights, ho
 - `Host Monitor: Refresh`
 - `Host Monitor: Print Top Processes` — one-off dump; `>` marks the CPU leader, `M` the memory leader
 - `Host Monitor: Reset Panel Card Layout`
+- `Host Monitor: Configure Columns…` — pick which columns the process and accelerator tables show (and, for the costly ones, what gets collected)
 - `Host Monitor: Toggle verbose log`
 
 ## Development

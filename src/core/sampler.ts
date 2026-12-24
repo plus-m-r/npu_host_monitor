@@ -4,7 +4,8 @@ import { CpuRaw, cpuUsagePct, indexById, readCpuRaw } from '../collectors/cpu';
 import { readMemory } from '../collectors/memory';
 import { computeNet, NetRawEntry, readNetRaw } from '../collectors/net';
 import { computeDisk, DiskRawEntry, readDiskRaw } from '../collectors/disk';
-import { indexProcesses, readProcRaw, topProcesses, UserNames } from '../collectors/process';
+import { enrichProcesses, indexProcesses, readProcRaw, readUptimeSec, topProcesses, UserNames } from '../collectors/process';
+import { procSources } from '../columns';
 import {
   CGroupInfo,
   cgroupCpuPct,
@@ -12,11 +13,11 @@ import {
   cgroupThrottlePct,
   containerMemory,
   emptyCGroup,
-  inContainer,
+  initContainer,
   readCGroup,
   resolveScope,
 } from '../collectors/cgroup';
-import { AcceleratorProvider, AcceleratorStatus, meanUtil } from '../accelerators/types';
+import { AcceleratorProvider, AcceleratorStatus, hasDevices, meanMem, meanUtil } from '../accelerators/types';
 import { AscendProvider } from '../accelerators/npuProvider';
 import { NvidiaProvider } from '../accelerators/gpuProvider';
 
@@ -31,6 +32,10 @@ export interface SamplerOptions {
   processTop: number;
   /** Whose resources to report: the container budget or the whole host. */
   scopeMode: 'auto' | 'host' | 'container';
+  /** Enabled top-process column ids: gates the extra per-pid file reads. */
+  processColumns: string[];
+  /** Enabled accelerator column ids: nvidia-smi queries only these fields. */
+  accelColumns: string[];
 }
 
 /**
@@ -49,8 +54,6 @@ export class Sampler {
   private readonly procUsers = new UserNames();
   private prevTs = 0;
   private running = false;
-  /** Whether we run inside a container: stable for the life of the process. */
-  private readonly containerHint = inContainer();
 
   private readonly providers: AcceleratorProvider[] = [];
   private readonly lastAccel = new Map<string, AcceleratorStatus>();
@@ -65,7 +68,7 @@ export class Sampler {
       this.providers.push(new AscendProvider({ command: opts.npuCommand, timeoutMs }));
     }
     if (opts.gpuEnabled) {
-      this.providers.push(new NvidiaProvider({ command: opts.gpuCommand, timeoutMs }));
+      this.providers.push(new NvidiaProvider({ command: opts.gpuCommand, timeoutMs, columns: opts.accelColumns }));
     }
   }
 
@@ -96,20 +99,25 @@ export class Sampler {
       const now = Date.now();
       const dt = this.prevTs > 0 ? Math.max(0.001, (now - this.prevTs) / 1000) : 0;
 
-      const cpuRaw = readCpuRaw();
-      const mem = readMemory();
+      // The base procfs reads are independent files: fire them together so a tick
+      // waits on the slowest, not on their sum, and none of them blocks the host.
+      const [cpuRaw, mem, netRaw, diskRaw, containerHint] = await Promise.all([
+        readCpuRaw(),
+        readMemory(),
+        readNetRaw(),
+        readDiskRaw(),
+        initContainer(),
+      ]);
       mem.origin = 'meminfo';
-      const netRaw = readNetRaw();
-      const diskRaw = readDiskRaw();
 
       // Whose resources are we allowed to report? Read-only cgroup files, all of
       // them best effort: a container may hide or remap any of this, which must
       // degrade to host-wide numbers rather than to an error.
-      const cg = this.opts.scopeMode === 'host' ? emptyCGroup() : readCGroup();
+      const cg = this.opts.scopeMode === 'host' ? emptyCGroup() : await readCGroup();
       const hostCores = cpuRaw.cores.length;
       const scope = resolveScope(cg, hostCores, mem.total, {
         mode: this.opts.scopeMode,
-        containerHint: this.containerHint,
+        containerHint,
       });
 
       // Only touch /proc/<pid> when someone actually wants the list; this is the
@@ -117,7 +125,7 @@ export class Sampler {
       // confined cgroup additionally narrows the walk to its own pids, which is
       // both honest and far cheaper than scanning the host.
       const pids = scope.confined && cg.procs ? new Set(cg.procs) : null;
-      const procRaw = this.opts.processTop > 0 ? readProcRaw(pids) : [];
+      const procRaw = this.opts.processTop > 0 ? await readProcRaw(pids) : [];
 
       // Refresh accelerators at most once per tick, never concurrently.
       if (this.providers.length && now - this.lastAccelAt >= Math.max(1000, this.opts.refreshIntervalSec * 1000)) {
@@ -165,7 +173,7 @@ export class Sampler {
         }
       }
 
-      const net = computeNet(this.prevNet, netRaw, dt);
+      const net = await computeNet(this.prevNet, netRaw, dt);
       const diskDevices = computeDisk(this.prevDisk, diskRaw, dt);
       const physical = net.filter((n) => n.physical);
       const cgroupMemory = containerMemory(cg, scope);
@@ -188,10 +196,22 @@ export class Sampler {
         devices = []; // io.stat gives one aggregate per device class, not diskstats names
       }
 
-      const processes =
-        this.opts.processTop > 0 && dt > 0
-          ? topProcesses(this.prevProcs, procRaw, { limit: this.opts.processTop, memTotal: memory.total, dt }, this.procUsers)
-          : [];
+      let processes: ProcSample[] = [];
+      if (this.opts.processTop > 0 && dt > 0) {
+        processes = topProcesses(this.prevProcs, procRaw, { limit: this.opts.processTop, memTotal: memory.total, dt });
+        // "灵活采集": only pay for the columns that are visible. Ranking came
+        // from the already-read stat; the survivor-only files (status/io/cmdline)
+        // and boot time are read here, and only when an enabled column needs them.
+        if (processes.length) {
+          const sources = procSources(this.opts.processColumns);
+          const needAge = this.opts.processColumns.includes('etime');
+          if (sources.has('status')) {
+            await this.procUsers.load();
+          }
+          const uptimeSec = needAge ? await readUptimeSec() : null;
+          await enrichProcesses(processes, { sources, uptimeSec, needAge, users: this.procUsers });
+        }
+      }
 
       if (scope.confined) {
         scope.throttlePct = cgroupThrottlePct(
@@ -255,7 +275,12 @@ export class Sampler {
 
   private accelUtil(s: Snapshot, kind: string): number {
     const a = s.accelerators.find((x) => x.kind === kind);
-    return a && a.available ? meanUtil(a.cards) : -1;
+    return hasDevices(a) ? meanUtil(a.cards) : -1;
+  }
+
+  private accelMem(s: Snapshot, kind: string): number {
+    const a = s.accelerators.find((x) => x.kind === kind);
+    return hasDevices(a) ? meanMem(a.cards) : -1;
   }
 
   private toPoint(s: Snapshot): HistoryPoint {
@@ -265,6 +290,8 @@ export class Sampler {
       memory: s.memory.used,
       npu: this.accelUtil(s, 'npu'),
       gpu: this.accelUtil(s, 'gpu'),
+      npuMem: this.accelMem(s, 'npu'),
+      gpuMem: this.accelMem(s, 'gpu'),
       netRx: s.net.rxRate,
       netTx: s.net.txRate,
       diskRead: s.disk.readRate ?? -1, // -1: nothing attributable, same as npu/gpu

@@ -8,6 +8,7 @@ import {
   cgroupIoRates,
   cgroupThrottlePct,
   candidatePaths,
+  cgroupDirs,
   containerMemory,
   emptyCGroup,
   inContainer,
@@ -17,6 +18,7 @@ import {
   parseSelfCgroup,
   readCGroup,
   resolveScope,
+  tightest,
 } from '../src/collectors/cgroup';
 import { Sampler } from '../src/core/sampler';
 import { Snapshot } from '../src/core/types';
@@ -64,6 +66,41 @@ test('parseIoStat sums rbytes/wbytes across devices', () => {
   assert.deepEqual(io, { read: 5120, written: 12288 });
   assert.equal(parseIoStat('259:0 rios=1 wios=1'), null);
   assert.equal(parseIoStat(null), null);
+});
+
+test('cgroupDirs walks leaf -> ancestors -> mount root', () => {
+  assert.deepEqual(
+    cgroupDirs('/kubepods.slice/podX.slice/containerY.scope', '/sys/fs/cgroup'),
+    [
+      '/sys/fs/cgroup/kubepods.slice/podX.slice/containerY.scope',
+      '/sys/fs/cgroup/kubepods.slice/podX.slice',
+      '/sys/fs/cgroup/kubepods.slice',
+      '/sys/fs/cgroup',
+    ],
+  );
+  // A private cgroup namespace reports "/": the mount root already is us.
+  assert.deepEqual(cgroupDirs('/', '/sys/fs/cgroup'), ['/sys/fs/cgroup']);
+});
+
+test('tightest picks the binding limit on an ancestor, not the leaf', () => {
+  // The leaf is unlimited ("max" -> null); the pod slice 6 rows up imposes 125 GB.
+  const rows = [
+    { d: '/leaf', max: null, cur: 1 },
+    { d: '/pod', max: 125 * GiB, cur: 40 * GiB },
+    { d: '/root', max: null, cur: 999 },
+  ];
+  const level = tightest(rows, (r) => r.max);
+  assert.equal(level.d, '/pod', 'the ancestor that actually limits us');
+  assert.equal(level.max, 125 * GiB);
+  assert.equal(level.cur, 40 * GiB, 'usage is charged at the same level as the limit');
+
+  // When nothing is limited, fall back to the leaf (never the whole-machine root).
+  const none = [{ d: '/leaf', max: null, cur: 5 }, { d: '/root', max: null, cur: 999 }];
+  assert.equal(tightest(none, (r) => r.max).d, '/leaf');
+
+  // The tightest of several finite limits wins.
+  const two = [{ d: '/a', max: 8 * GiB }, { d: '/b', max: 4 * GiB }];
+  assert.equal(tightest(two, (r) => r.max).d, '/b');
 });
 
 test('candidatePaths never lets a host read the root cgroup as its own', () => {
@@ -190,8 +227,8 @@ test('cgroupIoRates stays unknown instead of borrowing the host\'s counters', ()
 
 // Live checks: only structural invariants, because the sandbox may or may not
 // be confined and parallel test files make any exact figure a race.
-test('readCGroup degrades gracefully instead of throwing', { skip: !hasProc }, () => {
-  const g = readCGroup();
+test('readCGroup degrades gracefully instead of throwing', { skip: !hasProc }, async () => {
+  const g = await readCGroup();
   assert.ok([0, 1, 2].includes(g.version));
   if (g.version > 0) {
     assert.ok(g.memCurrent === null || g.memCurrent > 0);
@@ -201,8 +238,8 @@ test('readCGroup degrades gracefully instead of throwing', { skip: !hasProc }, (
   }
 });
 
-test('readCGroup does not substitute the root cgroup on a host', { skip: !hasProc }, () => {
-  const g = readCGroup();
+test('readCGroup does not substitute the root cgroup on a host', { skip: !hasProc }, async () => {
+  const g = await readCGroup();
   // Inside a namespace the mount root legitimately is us, and on the unified
   // root of a host it describes everybody else, so only test the nested case.
   if (g.version !== 2 || inContainer() || !g.path || g.path === '/') {
@@ -232,6 +269,8 @@ test('Sampler always emits a usable scope, host or confined', { skip: !hasProc }
       gpuCommand: 'nvidia-smi',
       processTop: 3,
       scopeMode: 'auto',
+      processColumns: ['pid', 'name', 'cpu', 'mem'],
+      accelColumns: [],
     },
     (s) => snaps.push(s),
   );
@@ -248,7 +287,7 @@ test('Sampler always emits a usable scope, host or confined', { skip: !hasProc }
 });
 
 test('a confined snapshot blanks disk io when the cgroup accounts none', { skip: !hasProc }, async () => {
-  const g = readCGroup();
+  const g = await readCGroup();
   if (g.version !== 2 || inContainer() || !g.path || g.path === '/') {
     return; // only the host case can be asserted without fabricating a container
   }
@@ -263,6 +302,8 @@ test('a confined snapshot blanks disk io when the cgroup accounts none', { skip:
       gpuCommand: 'nvidia-smi',
       processTop: 0,
       scopeMode: 'container',
+      processColumns: ['pid', 'name', 'cpu', 'mem'],
+      accelColumns: [],
     },
     (s) => snaps.push(s),
   );
@@ -293,6 +334,8 @@ test('scopeMode host suppresses cgroup accounting entirely', { skip: !hasProc },
       gpuCommand: 'nvidia-smi',
       processTop: 0,
       scopeMode: 'host',
+      processColumns: ['pid', 'name', 'cpu', 'mem'],
+      accelColumns: [],
     },
     (s) => snaps.push(s),
   );

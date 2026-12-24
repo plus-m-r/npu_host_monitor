@@ -1,9 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'fs';
 import { cpuUsagePct, CpuLine, readCpuRaw } from '../src/collectors/cpu';
 import { parseMeminfo, readMemory } from '../src/collectors/memory';
 import { readNetRaw } from '../src/collectors/net';
 import { readDiskRaw } from '../src/collectors/disk';
+import { Ring } from '../src/core/ring';
+import { HistoryPoint } from '../src/core/types';
+
+function hp(ts: number): HistoryPoint {
+  return { ts, cpu: 0, memory: 0, npu: -1, gpu: -1, npuMem: -1, gpuMem: -1, netRx: 0, netTx: 0, diskRead: 0, diskWrite: 0 };
+}
 
 function line(id: string, over: Partial<CpuLine> = {}): CpuLine {
   return { id, user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0, ...over };
@@ -27,16 +34,10 @@ test('cpuUsagePct: no elapsed time yields 0, not NaN', () => {
 });
 
 // Smoke tests against the real procfs; skipped where /proc is absent.
-const hasProc = (() => {
-  try {
-    return readCpuRaw().cores.length >= 0 && readNetRaw() !== null;
-  } catch {
-    return false;
-  }
-})();
+const hasProc = existsSync('/proc/stat') && existsSync('/proc/net/dev');
 
-test('readMemory returns positive total on Linux', { skip: !hasProc }, () => {
-  const m = readMemory();
+test('readMemory returns positive total on Linux', { skip: !hasProc }, async () => {
+  const m = await readMemory();
   assert.ok(m.total > 0, 'MemTotal should be positive');
   assert.ok(m.used >= 0 && m.used <= m.total);
 });
@@ -85,26 +86,41 @@ test('parseMeminfo: an unusable file yields zeroes rather than NaN', () => {
   assert.equal(m.used, 0);
 });
 
-test('readMemory follows a live allocation, so the figure is never cached', { skip: !hasProc }, () => {
-  const before = readMemory().used;
+test('readMemory follows a live allocation, so the figure is never cached', { skip: !hasProc }, async () => {
+  const before = (await readMemory()).used;
   const hold = Buffer.alloc(256 * 1024 * 1024, 1);
   let sum = 0;
   for (let i = 0; i < hold.length; i += 4096) {
     sum += hold[i]; // touch every page so the kernel really commits them
   }
-  const after = readMemory().used;
+  const after = (await readMemory()).used;
   assert.ok(sum > 0);
   // Only direction is asserted: parallel test processes move system memory too.
   assert.ok(after > before, `used should rise after allocating (${before} -> ${after})`);
 });
 
-test('readCpuRaw discovers at least one core', { skip: !hasProc }, () => {
-  const raw = readCpuRaw();
+test('readCpuRaw discovers at least one core', { skip: !hasProc }, async () => {
+  const raw = await readCpuRaw();
   assert.ok(raw.aggregate, 'aggregate cpu line should exist');
   assert.ok(raw.cores.length >= 1);
 });
 
-test('readNetRaw / readDiskRaw do not throw on real files', { skip: !hasProc }, () => {
-  assert.ok(readNetRaw() instanceof Map);
-  assert.ok(readDiskRaw() instanceof Map);
+test('readNetRaw / readDiskRaw do not throw on real files', { skip: !hasProc }, async () => {
+  assert.ok((await readNetRaw()) instanceof Map);
+  assert.ok((await readDiskRaw()) instanceof Map);
+});
+
+test('Ring holds a fixed capacity and evicts the oldest point', () => {
+  const r = new Ring(3);
+  for (let i = 1; i <= 10; i++) {
+    r.push(hp(i));
+  }
+  assert.equal(r.size, 3);
+  assert.deepEqual(r.all().map((p) => p.ts), [8, 9, 10]); // newest kept, oldest dropped
+});
+
+test('Ring with capacity 0 stores nothing (history disabled)', () => {
+  const r = new Ring(0);
+  r.push(hp(1));
+  assert.equal(r.size, 0);
 });

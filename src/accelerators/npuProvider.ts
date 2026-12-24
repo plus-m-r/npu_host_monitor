@@ -4,7 +4,9 @@ import { AcceleratorCard, AcceleratorStatus } from './types';
 import { SmiProvider } from './smiProvider';
 
 function toCard(c: NpuCard): AcceleratorCard {
-  // Prefer HBM as the reported memory; fall back to system Memory-Usage.
+  // Prefer HBM as the reported memory; fall back to system Memory-Usage. Keep
+  // both the raw HBM and the system Memory-Usage so the panel can show either
+  // as its own column, and expose AICore separately from the generic util.
   const memTotal = c.hbmTotal ?? c.memTotal;
   const memUsed = c.hbmUsed ?? c.memUsed;
   return {
@@ -13,8 +15,13 @@ function toCard(c: NpuCard): AcceleratorCard {
     name: c.name,
     health: c.health,
     utilPct: c.aiCorePct,
+    aiCorePct: c.aiCorePct,
     memUsed,
     memTotal,
+    hbmUsed: c.hbmUsed,
+    hbmTotal: c.hbmTotal,
+    sysMemUsed: c.memUsed,
+    sysMemTotal: c.memTotal,
     powerW: c.powerW,
     tempC: c.tempC,
     busId: c.busId,

@@ -1,4 +1,4 @@
-import * as fs from 'fs';
+import { readText, pathExists } from './asyncfs';
 import { NetInterface } from '../core/types';
 
 const PROC_NET_DEV = '/proc/net/dev';
@@ -11,7 +11,7 @@ const VIRTUAL_PREFIXES = [
 
 // bond0 aggregates physical slaves; count it but not its slaves to avoid double
 // adding. Keep it simple: treat a master as physical, slaves as non-physical.
-export function isPhysical(name: string): boolean {
+export async function isPhysical(name: string): Promise<boolean> {
   for (const p of VIRTUAL_PREFIXES) {
     if (p === 'bond' && /^bond\d+$/.test(name)) {
       return true; // a bond IS the physical-ish aggregate
@@ -24,14 +24,7 @@ export function isPhysical(name: string): boolean {
     }
   }
   // An enslaved interface reports master: in /sys/class/net/<if>/master
-  try {
-    if (fs.existsSync(`/sys/class/net/${name}/master`)) {
-      return false;
-    }
-  } catch {
-    /* ignore */
-  }
-  return true;
+  return !(await pathExists(`/sys/class/net/${name}/master`));
 }
 
 export interface NetRawEntry {
@@ -41,12 +34,10 @@ export interface NetRawEntry {
 }
 
 /** name -> cumulative counters. */
-export function readNetRaw(): Map<string, NetRawEntry> {
+export async function readNetRaw(): Promise<Map<string, NetRawEntry>> {
   const result = new Map<string, NetRawEntry>();
-  let text: string;
-  try {
-    text = fs.readFileSync(PROC_NET_DEV, 'utf8');
-  } catch {
+  const text = await readText(PROC_NET_DEV);
+  if (text === null) {
     return result;
   }
   for (const line of text.split('\n')) {
@@ -69,16 +60,21 @@ export function readNetRaw(): Map<string, NetRawEntry> {
   return result;
 }
 
-export function computeNet(prev: Map<string, NetRawEntry> | null, cur: Map<string, NetRawEntry>, dtSec: number): NetInterface[] {
+export async function computeNet(prev: Map<string, NetRawEntry> | null, cur: Map<string, NetRawEntry>, dtSec: number): Promise<NetInterface[]> {
+  const names = Array.from(cur.keys());
+  // Detect enslaved interfaces concurrently: one /sys stat per interface, but a
+  // host rarely has more than a handful so a bounded fan-out is enough.
+  const physical = await Promise.all(names.map((n) => isPhysical(n)));
   const out: NetInterface[] = [];
-  for (const [name, c] of cur) {
+  names.forEach((name, i) => {
+    const c = cur.get(name)!;
     const iface: NetInterface = {
       name,
       rxBytes: c.rxBytes,
       txBytes: c.txBytes,
       rxRate: 0,
       txRate: 0,
-      physical: isPhysical(name),
+      physical: physical[i],
     };
     const p = prev?.get(name);
     if (p && dtSec > 0) {
@@ -86,7 +82,7 @@ export function computeNet(prev: Map<string, NetRawEntry> | null, cur: Map<strin
       iface.txRate = Math.max(0, (c.txBytes - p.txBytes) / dtSec);
     }
     out.push(iface);
-  }
+  });
   out.sort((a, b) => a.name.localeCompare(b.name));
   return out;
 }

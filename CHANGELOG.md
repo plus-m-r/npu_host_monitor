@@ -2,6 +2,26 @@
 
 All notable changes to this extension are documented here.
 
+## [0.6.0] - 2026-12-24
+
+### Added
+- **Configurable, extensible data columns** — the process table and the accelerator table are now driven by a single column registry (`src/columns.ts`). Adding a metric column is one entry there plus, only if it needs a fresh file/query field, the collector that fills it.
+  - Top-process columns: PID, User, Name, **State**, CPU, MEM, RSS, **VIRT**, **PPID**, **THR**, **NI**, **AGE**, **SWAP**, **Disk R**, **Disk W**, **CMD**. Everything except user/swap (from `/proc/<pid>/status`), the two disk counters (from `/proc/<pid>/io`) and CMD (from `/proc/<pid>/cmdline`) is parsed **for free** out of the one `stat` line the walk already reads, so enabling State/VIRT/PPID/THR/NI/AGE adds no file I/O at all.
+  - Accelerator columns: Dev, Name, Health, Util, **AICore**, Memory, Mem%, **HBM**, **Mem-Use** (system memory), Temp, Power, **Power Cap**, **Mem Util**, **Encode**, **Decode**, **Fan**, **Bus**. Vendor-only columns are tagged by kind, so HBM/AICore show on NPU and Power Cap/Mem-Util/Encode/Decode/Fan on GPU, each silently skipped on the other.
+- **`Host Monitor: Configure Columns…`** command and a `⚙ columns` chip in the panel toolbar open a multi-select picker per table. Each column shows what it costs (`free`, `/proc/<pid>/status`, …) and which device kind it applies to, so the trade-off is explicit before you enable it.
+- Settings `npuMonitor.processes.columns` and `npuMonitor.accelerators.columns` (arrays of column ids, ordered). Changing either restarts the shared backend so collection matches display.
+- **GPU / NPU device-memory curves**: each accelerator card now draws a second sparkline for HBM/VRAM usage alongside utilisation, on an auto-fitted byte band.
+- **Chart-less cards repurpose their drag strip**: the Top Processes card has no curve to stretch, so its bottom strip now grows or shrinks the number of rows shown (live, with a floating count readout; double-click restores the configured top-N). This is a per-window view state like the layout, not a resampling — one shared strip pipeline drives a `chart` strategy for curve cards and a `rows` strategy for tables, so a future third mode is one new entry rather than new wiring.
+
+### Changed
+- **Container limits are found on the whole cgroup chain, not just the leaf.** The v2 reader used to look only at the cgroup named in `/proc/self/cgroup`, so when a runtime or systemd set `memory.max` / `cpu.max` on a **parent slice** (\u2026/pod….slice) while the leaf read `max`, nothing was detected and the panel fell back to host totals \u2014 e.g. a 125 GB container showing the machine's 1004 GB and every host core. It now walks leaf \u2192 ancestors \u2192 mount root and keeps the **tightest** limit, reading usage (`memory.current`, `memory.stat`, `cpu.stat`) charged at that same level, while the process set / io stay at the leaf so the host root is never reported as ours. This also narrows the top-process list back to the container's own pids once confinement is detected.
+- **Unified "device present" rule.** A single predicate (`hasDevices` on the TS side, `accelPresent` in the webview) now decides whether an accelerator is worth drawing, and the panel, status bar and history curves all route through it. An absent vendor \u2014 no `nvidia-smi`/`npu-smi`, no device, a failed or unparseable query \u2014 contributes **no card and no status item**; its internal `reason` string (the old "… not found" text) is never surfaced, so no card can read "not found". A `nvidia-smi` driver-error banner is likewise parsed to zero devices rather than a phantom GPU.
+- **The whole collector layer is async.** `cpu`, `memory`, `net`, `disk`, `cgroup` and `process` moved from `readFileSync` to `fs.promises` (a shared `src/collectors/asyncfs.ts` with a bounded-concurrency `mapLimit`). A sampling tick now issues independent `/proc` reads with `Promise.all` and paces the per-pid walk, so the extension host's main thread is no longer pinned for the duration of a tick. Behaviour and figures are unchanged.
+- "Flexible collection" is real, not just display: the enabled accelerator columns become exactly the `nvidia-smi --query-gpu` field set (so hiding Encode stops the CLI computing `encoder.utilization`), and the extra per-pid files are read **only for surviving ranked rows and only when the matching column is enabled**.
+
+### Tests
+- `test/gpu.test.ts`: `hasDevices` as the single visibility gate, and a driver-error banner yields zero cards. `test/collectors.test.ts`: the history `Ring` evicts the oldest point past its capacity and stores nothing at capacity 0, locking in that sampling is bounded and self-trimming rather than accumulating. `test/columns.test.ts` (new): `procSources` cost gating, `nvidiaQueryFields` (dropping a column drops its field, order is deterministic, GPU-only fields excluded), `selectCols`, `toColView` metadata stripping, `accelColHasData`, and positional parsing against a reduced field list. `test/process.test.ts` extended with the free `stat` columns and `enrichProcesses` AGE maths; existing collector/cgroup/ipc tests converted to the async API. 72 tests pass.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

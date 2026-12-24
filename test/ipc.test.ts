@@ -33,6 +33,8 @@ const opts: SamplerOptions = {
   gpuCommand: 'nvidia-smi',
   processTop: 0,
   scopeMode: 'host',
+  processColumns: ['pid', 'name', 'cpu', 'mem'],
+  accelColumns: [],
 };
 
 function tmpSocket(tag: string): string {

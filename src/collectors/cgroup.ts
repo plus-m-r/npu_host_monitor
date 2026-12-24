@@ -1,4 +1,4 @@
-import * as fs from 'fs';
+import { readText, pathExists } from './asyncfs';
 import { MemoryMetrics, ResourceScope } from '../core/types';
 
 // Container / slice awareness.
@@ -71,15 +71,13 @@ export function emptyCGroup(): CGroupInfo {
   };
 }
 
-function readFirst(paths: string[]): string | null {
+async function readFirst(paths: string[]): Promise<string | null> {
+  // Candidates are tried in order and most exist on the first hit, so a serial
+  // walk is cheaper than racing reads that mostly throw on absent paths.
   for (const p of paths) {
-    try {
-      const s = fs.readFileSync(p, 'utf8');
-      if (s.trim().length) {
-        return s.trim();
-      }
-    } catch {
-      /* try the next candidate */
+    const s = await readText(p);
+    if (s && s.trim().length) {
+      return s.trim();
     }
   }
   return null;
@@ -118,12 +116,9 @@ export function parseSelfCgroup(text: string): { v2: string; v1: Record<string, 
   return out;
 }
 
-function selfPaths(): { v2: string; v1: Record<string, string> } {
-  try {
-    return parseSelfCgroup(fs.readFileSync(SELF_CGROUP, 'utf8'));
-  } catch {
-    return { v2: '', v1: {} };
-  }
+async function selfPaths(): Promise<{ v2: string; v1: Record<string, string> }> {
+  const text = await readText(SELF_CGROUP);
+  return text === null ? { v2: '', v1: {} } : parseSelfCgroup(text);
 }
 
 /**
@@ -248,31 +243,95 @@ function parseProcs(raw: string | null): number[] | null {
   return ids.length ? ids : null;
 }
 
-export function readCGroup(): CGroupInfo {
-  const sp = selfPaths();
+/**
+ * Cgroup directories from our leaf up to the mount root, nearest first.
+ *
+ * A limit is enforced at *every* ancestor, so the budget that actually binds
+ * this process is the tightest one along the chain. Container runtimes and
+ * systemd routinely set it on a parent slice (\u2026/pod….slice) rather than on the
+ * cgroup our process sits in, so reading only the leaf sees "max" and wrongly
+ * concludes the whole machine is ours.
+ */
+export function cgroupDirs(rel: string, root = CG_ROOT): string[] {
+  const clean = rel.replace(/^\/+/, '').replace(/\/+$/, '');
+  const parts = clean ? clean.split('/') : [];
+  const out: string[] = [];
+  for (let i = parts.length; i >= 0; i--) {
+    const sub = parts.slice(0, i).join('/');
+    out.push(sub ? `${root}/${sub}` : root);
+  }
+  return out;
+}
+
+/** The row with the smallest finite limit, or the leaf (first row) when none is set. */
+export function tightest<T>(rows: T[], limit: (r: T) => number | null): T {
+  let best: T | null = null;
+  let bestVal = Infinity;
+  for (const r of rows) {
+    const v = limit(r);
+    if (v !== null && Number.isFinite(v) && v < bestVal) {
+      bestVal = v;
+      best = r;
+    }
+  }
+  return best ?? rows[0];
+}
+
+export async function readCGroup(): Promise<CGroupInfo> {
+  const [sp, namespaced] = await Promise.all([selfPaths(), initContainer()]);
   const v2 = sp.v2 || '/';
-  const namespaced = inContainer();
   const info = emptyCGroup();
   info.path = sp.v2 || Object.values(sp.v1)[0] || '';
 
   // ---- cgroup v2 (unified hierarchy) ------------------------------------
-  if (readFirst([`${CG_ROOT}/cgroup.controllers`]) !== null) {
-    const pick = (file: string) => readFirst(candidatePaths(v2, file, namespaced));
-    const stat = pick('memory.stat');
-    const cpuStat = pick('cpu.stat');
+  if ((await readFirst([`${CG_ROOT}/cgroup.controllers`])) !== null) {
     info.version = 2;
-    info.memLimit = parseBytes(pick('memory.max'));
-    info.memCurrent = parseBytes(pick('memory.current'));
-    info.memAnon = statValue(stat, 'anon');
-    info.memFile = statValue(stat, 'file');
-    info.swapLimit = parseBytes(pick('memory.swap.max'));
-    info.swapCurrent = parseBytes(pick('memory.swap.current'));
-    info.cpuQuota = parseCpuMax(pick('cpu.max'));
-    info.cpuSet = parseCpuSet(pick('cpuset.cpus.effective'));
+    const dirs = cgroupDirs(v2); // leaf -> ... -> mount root
+    const leaf = dirs[0];
+
+    // Read the two limit files across the whole chain in one concurrent pass,
+    // then keep the tightest limit and the usage charged at that same level.
+    const memRows = await Promise.all(
+      dirs.map(async (d) => ({
+        d,
+        max: parseBytes(await readText(`${d}/memory.max`)),
+        cur: parseBytes(await readText(`${d}/memory.current`)),
+      })),
+    );
+    const cpuRows = await Promise.all(
+      dirs.map(async (d) => ({
+        d,
+        quota: parseCpuMax(await readText(`${d}/cpu.max`)),
+      })),
+    );
+
+    const memLevel = tightest(memRows, (r) => r.max);
+    info.memLimit = memLevel.max;
+    info.memCurrent = memLevel.cur;
+    const [memStat, swapMax, swapCur] = await Promise.all([
+      readText(`${memLevel.d}/memory.stat`),
+      readText(`${memLevel.d}/memory.swap.max`),
+      readText(`${memLevel.d}/memory.swap.current`),
+    ]);
+    info.memAnon = statValue(memStat, 'anon');
+    info.memFile = statValue(memStat, 'file');
+    info.swapLimit = parseBytes(swapMax);
+    info.swapCurrent = parseBytes(swapCur);
+
+    const cpuLevel = tightest(cpuRows, (r) => r.quota);
+    info.cpuQuota = cpuLevel.quota;
+    const cpuStat = await readText(`${cpuLevel.d}/cpu.stat`);
     info.cpuUsageUsec = statValue(cpuStat, 'usage_usec');
     info.cpuThrottledUsec = statValue(cpuStat, 'throttled_usec');
-    info.procs = parseProcs(pick('cgroup.procs'));
-    const io = parseIoStat(pick('io.stat'));
+
+    // cpuset.cpus.effective already intersects every ancestor, so the leaf is
+    // authoritative; walk up the chain only if the leaf exposes none.
+    info.cpuSet = parseCpuSet(await readFirst(dirs.map((d) => `${d}/cpuset.cpus.effective`)));
+
+    // Our own process set and io stay at the leaf: the root would describe the
+    // whole machine, which is precisely what must not be reported as ours.
+    info.procs = parseProcs(await readText(`${leaf}/cgroup.procs`));
+    const io = parseIoStat(await readText(`${leaf}/io.stat`));
     if (io) {
       info.ioRead = io.read;
       info.ioWritten = io.written;
@@ -283,9 +342,9 @@ export function readCGroup(): CGroupInfo {
   // ---- cgroup v1 (separate controller mounts) ---------------------------
   // A controller we have no line for cannot be located, and guessing the mount
   // root would report the whole machine, so only a namespace justifies it.
-  const v1Pick = (rel: string | undefined, mount: string, file: string): string | null =>
+  const v1Pick = (rel: string | undefined, mount: string, file: string): Promise<string | null> =>
     rel === undefined && !namespaced
-      ? null
+      ? Promise.resolve(null)
       : readFirst(candidatePaths(rel ?? '', file, namespaced, `${CG_ROOT}/${mount}`));
   const memRel = sp.v1.memory;
   const cpuRel = sp.v1.cpu ?? sp.v1['cpu,cpuacct'];
@@ -297,29 +356,40 @@ export function readCGroup(): CGroupInfo {
   }
   info.version = 1;
   const memPick = (file: string) => v1Pick(memRel, 'memory', file);
-  info.memLimit = parseBytes(memPick('memory.limit_in_bytes'));
-  info.memCurrent = parseBytes(memPick('memory.usage_in_bytes'));
-  const memstat = memPick('memory.stat');
+  const [memLim, memUsage, memstat, memswLim, memsw, cpuQuotaR, cpuPeriodR, cpusetV1, usageNs, procsV1, blk] = await Promise.all([
+    memPick('memory.limit_in_bytes'),
+    memPick('memory.usage_in_bytes'),
+    memPick('memory.stat'),
+    memPick('memory.memsw.limit_in_bytes'),
+    memPick('memory.memsw.usage_in_bytes'),
+    v1Pick(cpuRel, 'cpu', 'cpu.cfs_quota_us'),
+    v1Pick(cpuRel, 'cpu', 'cpu.cfs_period_us'),
+    v1Pick(setRel, 'cpuset', 'cpuset.cpus'),
+    v1Pick(acctRel, 'cpuacct', 'cpuacct.usage'),
+    memPick('cgroup.procs'),
+    v1Pick(blkRel, 'blkio', 'blkio.io_service_recursive'),
+  ]);
+  info.memLimit = parseBytes(memLim);
+  info.memCurrent = parseBytes(memUsage);
   info.memFile = statValue(memstat, 'total_cache');
   info.memAnon = statValue(memstat, 'total_rss');
-  info.swapLimit = parseBytes(memPick('memory.memsw.limit_in_bytes'));
+  info.swapLimit = parseBytes(memswLim);
   // v1 reports memsw as a combined total, so swap usage is the difference.
-  const memsw = parseBytes(memPick('memory.memsw.usage_in_bytes'));
-  if (memsw !== null && info.memCurrent !== null) {
-    info.swapCurrent = Math.max(0, memsw - info.memCurrent);
+  const memswBytes = parseBytes(memsw);
+  if (memswBytes !== null && info.memCurrent !== null) {
+    info.swapCurrent = Math.max(0, memswBytes - info.memCurrent);
   }
 
-  const quota = parseBytes(v1Pick(cpuRel, 'cpu', 'cpu.cfs_quota_us'));
-  const period = parseBytes(v1Pick(cpuRel, 'cpu', 'cpu.cfs_period_us'));
+  const quota = parseBytes(cpuQuotaR);
+  const period = parseBytes(cpuPeriodR);
   if (quota && period) {
     info.cpuQuota = quota / period;
   }
-  info.cpuSet = parseCpuSet(v1Pick(setRel, 'cpuset', 'cpuset.cpus'));
-  const usageNs = parseBytes(v1Pick(acctRel, 'cpuacct', 'cpuacct.usage'));
-  info.cpuUsageUsec = usageNs !== null ? Math.floor(usageNs / 1000) : null;
-  info.procs = parseProcs(memPick('cgroup.procs'));
+  info.cpuSet = parseCpuSet(cpusetV1);
+  const usageNsBytes = parseBytes(usageNs);
+  info.cpuUsageUsec = usageNsBytes !== null ? Math.floor(usageNsBytes / 1000) : null;
+  info.procs = parseProcs(procsV1);
   // v1 blkio reports "device Read|Write bytes" lines per controller file.
-  const blk = v1Pick(blkRel, 'blkio', 'blkio.io_service_recursive');
   if (blk) {
     let read = 0;
     let written = 0;
@@ -343,33 +413,33 @@ export function readCGroup(): CGroupInfo {
 }
 
 /** Rough container signals that do not depend on a limit being present. */
-export function detectContainer(): boolean {
+export async function detectContainer(): Promise<boolean> {
   for (const marker of ['/.dockerenv', '/run/.containerenv', '/dev/.lxc-boot-id']) {
-    try {
-      fs.accessSync(marker);
+    if (await pathExists(marker)) {
       return true;
-    } catch {
-      /* marker absent */
     }
   }
-  try {
-    return /containerd|kubepods|docker|lxc|podman|libpod/.test(fs.readFileSync('/proc/1/cgroup', 'utf8'));
-  } catch {
-    return false;
-  }
+  const c1 = await readText('/proc/1/cgroup');
+  return c1 !== null && /containerd|kubepods|docker|lxc|podman|libpod/.test(c1);
 }
 
 let containerCached: boolean | null = null;
 
 /**
- * Cached {@link detectContainer}: the markers cannot change while we run, and
- * {@link readCGroup} needs the answer on every attribute lookup.
+ * Compute the container marker once (async) and cache it: the markers cannot
+ * change while we run, and every attribute lookup in {@link readCGroup} needs
+ * the answer. Await this before reading {@link inContainer} synchronously.
  */
-export function inContainer(): boolean {
+export async function initContainer(): Promise<boolean> {
   if (containerCached === null) {
-    containerCached = detectContainer();
+    containerCached = await detectContainer();
   }
   return containerCached;
+}
+
+/** The cached {@link detectContainer} result; false until {@link initContainer}. */
+export function inContainer(): boolean {
+  return containerCached ?? false;
 }
 
 export interface ScopeInput {

@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { ColView } from '../columns';
 
 function nonce(): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -84,6 +85,11 @@ svg.spark { width: 100%; height: 42px; display: block; margin-top: 8px; }
 }
 .rz > i { width: 36px; height: 3px; border-radius: 2px; background: var(--vscode-descriptionForeground); opacity: .3; }
 .rz:hover > i, .rz.on > i { opacity: .95; background: var(--vscode-charts-blue); }
+.rzlab {
+  position: fixed; z-index: 20; pointer-events: none; font-size: .7rem; white-space: nowrap;
+  padding: 1px 8px; border-radius: 10px; background: var(--vscode-badge-background);
+  color: var(--vscode-badge-foreground); box-shadow: 0 1px 5px rgba(0, 0, 0, .35);
+}
 .muted { color: var(--vscode-descriptionForeground); font-style: italic; }
 .axis { font-size: .68rem; color: var(--vscode-descriptionForeground); margin-top: 2px; }
 .pill { font-size: .72rem; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--vscode-panel-border); }
@@ -119,6 +125,50 @@ const JS = `
   function cores(n){ return Number.isFinite(n) ? (n<10 ? (Math.round(n*100)/100).toString() : String(Math.round(n))) : '?'; }
   function level(v){ return v>=92?'crit':(v>=80?'warn':'ok'); }
   function fillColor(v){ return v>=92?'var(--vscode-charts-red)':(v>=80?'var(--vscode-charts-orange)':'var(--vscode-charts-green)'); }
+  // Uptime-style duration: 45s, 12m30s, 3h20m, 5d4h — no leading zeros.
+  function dur(s){
+    s=Math.round(s||0);
+    if(s<0) return '\u2014';
+    if(s<60) return s+'s';
+    var m=Math.floor(s/60);
+    if(m<60) return m+'m'+(s%60?s%60+'s':'');
+    var h=Math.floor(m/60);
+    if(h<24) return h+'h'+(m%60?m%60+'m':'');
+    var d=Math.floor(h/24);
+    return d+'d'+(h%24?h%24+'h':'');
+  }
+  // Which formatters are numeric — drives right-alignment + tabular figures.
+  function isNumCol(col){
+    switch(col.fmt){
+      case 'text': case 'devId': return false;
+      default: return true;
+    }
+  }
+  /**
+   * Render one cell from a column definition and a row object. Every value the
+   * backend may leave unset (a controller that is not delegated, a device that
+   * does not report the field) shows as an em dash rather than 0 or NaN, so a
+   * missing figure never masquerades as an idle one.
+   */
+  function fmtVal(col,row,kind){
+    if(col.fmt==='devId') return escapeHtml(String(kind==null?'':kind)+row.id);
+    var v=row[col.field], v2=col.field2?row[col.field2]:undefined;
+    var num=(x)=>x!=null && Number.isFinite(Number(x));
+    switch(col.fmt){
+      case 'int': return num(v)?String(Math.round(Number(v))):'\u2014';
+      case 'text': return (v==null||v==='')?'\u2014':escapeHtml(v);
+      case 'pct1': return num(v)?pct1(Number(v)):'\u2014';
+      case 'pctInt': return num(v)?pct(Number(v)):'\u2014';
+      case 'bytes': return num(v)?bytes(Number(v),1):'\u2014';
+      case 'bytesSmart': return num(v)?bytesSmart(Number(v)):'\u2014';
+      case 'pairBytes': return num(v)?bytesSmart(Number(v))+' / '+bytesSmart(Number(v2)):'\u2014';
+      case 'pctRatio': return (num(v)&&num(v2)&&Number(v2)>0)?pct(Number(v)/Number(v2)*100):'\u2014';
+      case 'tempC': return num(v)?Math.round(Number(v))+'\u00b0C':'\u2014';
+      case 'watt': return num(v)?(Math.round(Number(v)*10)/10)+' W':'\u2014';
+      case 'dur': return num(v)?dur(Number(v)):'\u2014';
+      default: return escapeHtml(v);
+    }
+  }
 
   function spark(values, max, min){
     if(!values || values.length<2) return '';
@@ -157,29 +207,55 @@ const JS = `
     return '<div class="axis">trend \\u00b7 '+fmt(t.from)+' \\u2013 '+fmt(t.to)+' \\u00b7 auto scale</div>';
   }
 
-  function renderAccelCard(a, utilSeries){
-    var isNpu=a.kind==='npu';
-    var cols='<th>Dev</th><th>Name</th>'+(isNpu?'<th>Health</th>':'')+'<th>Util</th><th>Memory</th><th>Temp</th><th>Power</th>';
+  function renderAccelCard(a, utilSeries, memSeries, cols){
+    // Keep only columns that (a) apply to this vendor and (b) actually have a
+    // value on at least one card, so enabling HBM on an NVIDIA box (or Mem-Use
+    // on a device that omits it) silently drops instead of showing a blank row.
+    const list=(cols||[]).filter(function(col){
+      if(col.kinds && col.kinds.indexOf(a.kind)<0) return false;
+      if(col.fmt==='devId') return true;
+      return a.cards.some(function(c){
+        const v=c[col.field], w=col.field2?c[col.field2]:undefined;
+        return (v!=null&&v!=='')||(w!=null&&w!=='');
+      });
+    });
+    var head=list.map(function(col){ return '<th'+(isNumCol(col)?' class="num"':'')+'>'+escapeHtml(col.label)+'</th>'; }).join('');
     var rows='';
     for(const c of a.cards){
-      const health=(c.health||'').toLowerCase();
-      const hc=health==='ok'?'ok':(health==='warning'?'warn':(health==='critical'?'crit':''));
-      rows+='<tr><td>'+escapeHtml(a.kind)+c.id+'</td><td>'+escapeHtml(c.name||'')+'</td>';
-      if(isNpu){ rows+='<td class="'+hc+'">'+escapeHtml(c.health||'\\u2014')+'</td>'; }
-      rows+='<td>'+(c.utilPct!=null?pct(c.utilPct):'\\u2014')+'</td>'
-        +'<td>'+(c.memUsed!=null?bytesSmart(c.memUsed)+' / '+bytesSmart(c.memTotal):'\\u2014')+'</td>'
-        +'<td>'+(c.tempC!=null?c.tempC+'\\u00b0C':'\\u2014')+'</td>'
-        +'<td>'+(c.powerW!=null?c.powerW+'W':'\\u2014')+'</td></tr>';
+      rows+='<tr>'+list.map(function(col){
+        if(col.field==='health'){
+          const h=(c.health||'').toLowerCase();
+          const hc=h==='ok'?'ok':(h==='warning'?'warn':(h==='critical'?'crit':''));
+          return '<td class="'+hc+'">'+escapeHtml(c.health||'\u2014')+'</td>';
+        }
+        return '<td'+(isNumCol(col)?' class="num"':'')+'>'+fmtVal(col,c,a.kind)+'</td>';
+      }).join('')+'</tr>';
     }
+    // Two curves per device: utilisation on a fixed 0..100 axis, and device
+    // memory (VRAM/HBM) on an auto-fitted byte band so slow allocation drift
+    // stays visible instead of flattening against the card's total.
     var curve='';
     if(utilSeries && utilSeries.length>1){
-      curve='<div class="k" style="margin-top:8px">Util over time</div>'+spark(utilSeries,100);
+      curve+='<div class="k" style="margin-top:8px">Util over time</div>'+spark(utilSeries,100);
     }
-    return '<table><thead><tr>'+cols+'</tr></thead><tbody>'+rows+'</tbody></table>'+curve;
+    if(memSeries && memSeries.length>1){
+      const t=trend(memSeries, 0.15, 32*1024*1024);
+      if(t){ curve+='<div class="k" style="margin-top:8px">Memory over time</div>'+t.svg+band(t,bytesSmart); }
+    }
+    var body=list.length?'<table><thead><tr>'+head+'</tr></thead><tbody>'+rows+'</tbody></table>':'<div class="muted empty">No accelerator columns enabled for this device.</div>';
+    return body+curve;
   }
 
   function accelSeries(h, kind){
     return (h||[]).map(function(x){return x[kind];}).filter(function(v){return typeof v==='number' && v>=0;});
+  }
+
+  // The one rule for "draw an accelerator card": the backend reported a real
+  // device. A vendor that is absent (no CLI, no device, a failed query) simply
+  // contributes no card \u2014 its internal reason string is never rendered, so a
+  // card can never read "not found".
+  function accelPresent(a){
+    return a && a.available && a.cards && a.cards.length>0;
   }
 
   // CPU: inside a cgroup the percentage is of the container's own budget, so
@@ -231,30 +307,43 @@ const JS = `
 
   // Top processes: the backend sends the union of the top-N by CPU and by
   // memory; which one to display and how deep is decided here, per window.
-  function renderProcs(s, limit, sc){
+  function renderProcs(s, data, sc, cols){
     const all=(s.processes||[]).slice();
     if(!all.length){
       return '<div class="muted empty">Process list disabled (npuMonitor.processes.top = 0)</div>';
     }
+    const list=cols&&cols.length?cols:[];
     const key = procSort==='mem' ? function(p){return p.rss;} : function(p){return p.cpuPct||0;};
     all.sort(function(a,b){ return key(b)-key(a) || (b.cpuPct||0)-(a.cpuPct||0); });
-    const rows=all.slice(0, Math.max(1, limit||10));
-    var cpuCls='sortable'+(procSort==='cpu'?' active':''), memCls='sortable'+(procSort==='mem'?' active':'');
-    var html='<table><thead><tr><th>PID</th><th>User</th><th>Name</th>'
-      +'<th class="num '+cpuCls+'" data-sort="cpu">CPU'+(procSort==='cpu'?' \\u2193':'')+'</th>'
-      +'<th class="num '+memCls+'" data-sort="mem">MEM'+(procSort==='mem'?' \\u2193':'')+'</th>'
-      +'<th class="num">RSS</th></tr></thead><tbody>';
-    for(const p of rows){
-      html+='<tr><td>'+p.pid+'</td><td>'+escapeHtml(p.user||'')+'</td>'
-        +'<td class="name" title="'+escapeHtml(p.name)+'">'+escapeHtml(p.name)+'</td>'
-        +'<td class="num">'+one(p.cpuPct||0,1)+'%</td>'
-        +'<td class="num">'+one(p.memPct||0,1)+'%</td>'
-        +'<td class="num">'+bytesSmart(p.rss)+'</td></tr>';
+    // Render every row the backend sent (up to a hard DOM cap) and hide the tail,
+    // so dragging the card\u2019s strip can reveal or hide rows live, with no re-render
+    // and no extra sampling \u2014 the depth is pure per-window view state.
+    const deep=all.slice(0, Math.min(all.length, MAX_ROWS));
+    const shown=Math.max(1, Math.min(deep.length, displayRows(data, 'procs')));
+    // CPU and MEM headers stay sortable whichever columns are enabled: a column
+    // maps to a sorter through its underlying field, so reordering columns does
+    // not break the click-to-resort affordance.
+    var head=list.map(function(col){
+      var cls=isNumCol(col)?'num ':'';
+      var sort='';
+      if(col.field==='cpuPct'){ cls+='sortable'+(procSort==='cpu'?' active':''); sort=' data-sort="cpu"'; }
+      else if(col.field==='memPct'){ cls+='sortable'+(procSort==='mem'?' active':''); sort=' data-sort="mem"'; }
+      var arrow=col.field==='cpuPct'&&procSort==='cpu'?'\u2193':(col.field==='memPct'&&procSort==='mem'?'\u2193':'');
+      return '<th class="'+cls.trim()+'"'+sort+'>'+escapeHtml(col.label)+arrow+'</th>';
+    }).join('');
+    var html='<table><thead><tr>'+head+'</tr></thead><tbody>';
+    for(let i=0;i<deep.length;i++){
+      const p=deep[i];
+      html+='<tr class="prow"'+(i<shown?'':' style="display:none"')+'>'+list.map(function(col){
+        if(col.field==='name') return '<td class="name" title="'+escapeHtml(p.name)+'">'+escapeHtml(p.name)+'</td>';
+        if(col.field==='cmdline') return '<td class="name" title="'+escapeHtml(p.cmdline||'')+'">'+fmtVal(col,p)+'</td>';
+        return '<td'+(isNumCol(col)?' class="num"':'')+'>'+fmtVal(col,p)+'</td>';
+      }).join('')+'</tr>';
     }
     html+='</tbody></table>';
-    const src=sc&&sc.confined ? ('cgroup'+(sc.procs!=null?' \\u00b7 '+sc.procs+' procs':'')) : 'whole host';
-    html+='<div class="axis">'+rows.length+' shown \\u00b7 ranked over '+escapeHtml(src)
-      +' \\u00b7 cpu% of one core \\u00b7 mem% of '+bytesSmart(s.memory.total)+'</div>';
+    const src=sc&&sc.confined ? ('cgroup'+(sc.procs!=null?' \u00b7 '+sc.procs+' procs':'')) : 'whole host';
+    html+='<div class="axis"><span class="proccount">'+shown+'</span> of '+deep.length+' shown \u00b7 ranked over '+escapeHtml(src)
+      +' \u00b7 drag the bottom strip for more \u00b7 cpu% of one core \u00b7 mem% of '+bytesSmart(s.memory.total)+'</div>';
     return html;
   }
 
@@ -288,19 +377,19 @@ const JS = `
     const s=data.snapshot, h=data.history, sc=s.scope;
     const memP = s.memory.total?(s.memory.used/s.memory.total*100):0;
     const cards=[];
-    const accels=(s.accelerators||[]).filter(function(a){return a.available && a.cards && a.cards.length;});
+    const accels=(s.accelerators||[]).filter(accelPresent);
     for(const a of accels){
       const tag=sc&&sc.confined?'visible devices only':'';
       cards.push({ id:'acc:'+a.kind, group:'Accelerators', title:a.label, tag:tag, wide:true,
-                   body:renderAccelCard(a, accelSeries(h,a.kind)) });
+                   body:renderAccelCard(a, accelSeries(h,a.kind), accelSeries(h,a.kind+'Mem'), data.accelColumns) });
     }
     cards.push({ id:'cpu', group:'System', title:'CPU', tag:sc&&sc.confined?'container':'host',
                  body:renderCpu(s,sc), extra:spark(h.map(x=>x.cpu),100) });
     cards.push({ id:'mem', group:'System', title:'Memory', tag:sc&&sc.confined?(s.memory.origin==='cgroup'?'cgroup':'container'):'host',
                  body:renderMem(s,sc), level:level(memP),
                  extra:memChart(h.map(x=>x.memory), s, data.memoryScale) });
-    cards.push({ id:'procs', group:'Processes', title:'Top Processes', tag:sc&&sc.confined&&sc.procs!=null?sc.procs+' procs':'',
-                 body:renderProcs(s, data.processRows, sc) });
+    cards.push({ id:'procs', group:'Processes', title:'Top Processes', tag:sc&&sc.confined&&sc.procs!=null?sc.procs+' procs':'', resize:'rows',
+                 body:renderProcs(s, data, sc, data.processColumns) });
     cards.push({ id:'io', group:'System', title:'Network &amp; Disk', tag:sc&&sc.confined?(s.disk.readRate===null?'net \\u00b7 no io acct':'cgroup'):'host', body:renderIo(s,{
       netRx:h.map(x=>x.netRx), netTx:h.map(x=>x.netTx), diskRead:h.map(x=>x.diskRead), diskWrite:h.map(x=>x.diskWrite) }, sc) });
     return cards;
@@ -337,6 +426,67 @@ const JS = `
     cardEl.querySelectorAll('svg.spark').forEach(function(svg){ svg.style.height=px+'px'; });
   }
 
+  // Hard ceiling on process rows kept in the DOM, whatever the backend sent: the
+  // card is small, and a very deep list belongs in the output channel, not here.
+  var MAX_ROWS = 50;
+
+  function displayRows(data, id){
+    var cap=Math.max(1, Math.min(((data.snapshot&&data.snapshot.processes)||[]).length, MAX_ROWS));
+    var n=Number((data.rows||{})[id]);
+    if(Number.isFinite(n) && n>=1) return Math.min(cap, Math.round(n));
+    return Math.min(cap, data.processRows||10); // default depth is the configured top-N
+  }
+
+  // Live row reveal/hide for the processes strip: flip the pre-rendered tail
+  // rather than re-render, so dragging stays smooth and the numbers stay the
+  // ones the last snapshot actually carried.
+  function setProcRows(card, val){
+    if(!card) return;
+    var tb=card.querySelector('tbody');
+    if(!tb) return;
+    var trs=tb.querySelectorAll('tr.prow');
+    for(var i=0;i<trs.length;i++){ trs[i].style.display = i<val ? '' : 'none'; }
+    var ax=card.querySelector('.proccount');
+    if(ax) ax.textContent=String(Math.min(val, trs.length));
+  }
+
+  function rememberRows(id, n){
+    if(!last) return;
+    if(!last.rows) last.rows = {};
+    if(n > 0) last.rows[id] = n; else delete last.rows[id];
+  }
+
+  // A card's bottom strip is a Strategy: the same drag pipeline drives different
+  // things depending on what the card can be resized *into*. Curve cards stretch
+  // their charts; a chart-less table (processes) instead grows or shrinks its row
+  // count. Adding a third mode later is one more entry here, no new wiring.
+  var STRIPS = {
+    chart: {
+      tip: 'drag to stretch this card\u2019s charts \u00b7 double-click to reset',
+      min: 24, max: 600,
+      read: function(data, id){ return chartH(data, id); },
+      value: function(base, dY){ return base + dY; },
+      show: function(card, val){ setChartHeight(card, val); },
+      label: function(val){ return val + 'px'; },
+      remember: function(id, val){ rememberChart(id, val); },
+      post: function(id, val){ vscode.postMessage({ type:'resizeChart', id:id, px:val }); }
+    },
+    rows: {
+      tip: 'drag to show more / fewer rows \u00b7 double-click to reset',
+      min: 3,
+      read: function(data, id){ return displayRows(data, id); },
+      value: function(base, dY){ return base + Math.round(dY / 28); }, // ~28px per row
+      maxFor: function(card){
+        var tb=card.querySelector('tbody');
+        return tb ? Math.max(3, tb.querySelectorAll('tr.prow').length) : 3;
+      },
+      show: function(card, val){ setProcRows(card, val); },
+      label: function(val){ return val + (val===1?' row':' rows'); },
+      remember: function(id, val){ rememberRows(id, val); },
+      post: function(id, val){ vscode.postMessage({ type:'resizeRows', id:id, n:val }); }
+    }
+  };
+
   function cardEl(card, data){
     const el=document.createElement('div');
     el.className='card'+(card.wide?' accel':'');
@@ -357,13 +507,16 @@ const JS = `
       x.innerHTML=card.extra;
       el.appendChild(x);
     }
+    const mode=card.resize||'chart';
     const rz=document.createElement('div');
     rz.className='rz';
     rz.dataset.rz=card.id;
-    rz.title='drag to stretch this card\\u2019s charts \\u00b7 double-click to reset';
+    rz.dataset.strip=mode;
+    rz.title=STRIPS[mode].tip;
     rz.innerHTML='<i></i>';
     el.appendChild(rz);
-    setChartHeight(el, chartH(data, card.id));
+    if(mode==='rows'){ setProcRows(el, displayRows(data, card.id)); }
+    else { setChartHeight(el, chartH(data, card.id)); }
     return el;
   }
 
@@ -391,9 +544,15 @@ const JS = `
     reset.title='Show every card, restore the default order and chart heights';
     reset.onclick=function(){ vscode.postMessage({ type:'resetLayout' }); };
     t.appendChild(reset);
+    const cols=document.createElement('span');
+    cols.className='chip reset';
+    cols.textContent='\u2699 columns';
+    cols.title='Choose which columns the process and accelerator tables show (and what gets collected)';
+    cols.onclick=function(){ vscode.postMessage({ type:'configColumns' }); };
+    t.appendChild(cols);
     const hint=document.createElement('span');
     hint.className='hint';
-    hint.textContent='drag a header to reorder \\u00b7 drag the bottom strip to stretch the curve \\u00b7 per window';
+    hint.textContent='drag a header to reorder \u00b7 drag the bottom strip to stretch a curve or grow a table \u00b7 per window';
     t.appendChild(hint);
   }
 
@@ -429,6 +588,7 @@ const JS = `
   function wireResize(root, data){
     root.querySelectorAll('.rz').forEach(function(handle){
       const id=handle.dataset.rz;
+      const S=STRIPS[handle.dataset.strip] || STRIPS.chart;
       handle.addEventListener('pointerdown', function(e){
         e.preventDefault();
         e.stopPropagation();
@@ -437,11 +597,21 @@ const JS = `
         sizing=id;
         handle.classList.add('on');
         try{ handle.setPointerCapture(e.pointerId); }catch(_){}
-        const startY=e.clientY, startH=(data.charts||{})[id]||chartH(data,id);
-        let h=startH;
+        const startY=e.clientY;
+        let val=S.read(data, id);
+        const badge=document.createElement('div');
+        badge.className='rzlab';
+        document.body.appendChild(badge);
+        function clamp(v){ return Math.max(S.min, Math.min(S.maxFor ? S.maxFor(card) : S.max, Math.round(v))); }
+        function paint(ev){
+          badge.textContent=S.label(val);
+          badge.style.left=(ev.clientX+14)+'px';
+          badge.style.top=(ev.clientY+14)+'px';
+        }
         function move(ev){
-          h=Math.max(24, Math.min(600, Math.round(startH + (ev.clientY-startY))));
-          setChartHeight(card, h);
+          val=clamp(S.value(base, ev.clientY-startY));
+          S.show(card, val);
+          paint(ev);
         }
         function up(){
           handle.removeEventListener('pointermove', move);
@@ -450,10 +620,13 @@ const JS = `
           handle.classList.remove('on');
           try{ handle.releasePointerCapture(e.pointerId); }catch(_){}
           sizing=null;
-          vscode.postMessage({ type:'resizeChart', id:id, px:h });
-          rememberChart(id, h);
+          badge.remove();
+          S.remember(id, val);
+          S.post(id, val);
           repaint();
         }
+        const base=clamp(val);
+        val=base; paint(e);
         handle.addEventListener('pointermove', move);
         handle.addEventListener('pointerup', up);
         handle.addEventListener('pointercancel', up);
@@ -463,8 +636,9 @@ const JS = `
       handle.addEventListener('dblclick', function(e){
         e.preventDefault();
         e.stopPropagation();
-        vscode.postMessage({ type:'resizeChart', id:id, px:0 });
-        rememberChart(id, 0);
+        // A zero value means "unset": the strategy restores its own default.
+        S.remember(id, 0);
+        S.post(id, 0);
         repaint();
       });
     });
@@ -564,10 +738,15 @@ export interface PanelViewState {
   order: string[];
   /** Chart height per card id, in pixels; what the drag strips write. */
   charts: Record<string, number>;
+  /** Displayed row count per table card id; what a chart-less strip writes. */
+  rows: Record<string, number>;
   chartHeight: number;
   role?: string;
   processRows: number;
   memoryScale: 'auto' | 'total';
+  /** Enabled columns, already resolved to their slim render view. */
+  processColumns: ColView[];
+  accelColumns: ColView[];
 }
 
 export function renderHtml(webview: vscode.Webview, extensionUri: vscode.Uri, cspSource: string): string {

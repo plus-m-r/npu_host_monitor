@@ -79,6 +79,21 @@ export interface ProcSample {
   cpuPct?: number;
   memPct?: number;
   user?: string;
+  // Fields that come free from the one /proc/<pid>/stat read already done during
+  // the walk, so exposing them as columns costs no extra I/O.
+  state?: string;     // R/S/D/Z/T/I (field 3)
+  ppid?: number;      // parent pid (field 4)
+  nice?: number;      // scheduling niceness (field 19)
+  threads?: number;   // thread count (field 20)
+  startTime?: number; // boot-relative ticks at exec (field 22)
+  vsize?: number;     // virtual memory bytes (field 23)
+  // Fields that need an EXTRA per-pid file, therefore read only for the ranked
+  // survivors and only when a visible column asks for them ("灵活采集").
+  cmdline?: string;   // full argv from /proc/<pid>/cmdline
+  ioRead?: number;    // bytes read, /proc/<pid>/io rchar
+  ioWrite?: number;   // bytes written, /proc/<pid>/io wchar
+  swap?: number;      // bytes, /proc/<pid>/status Swap
+  ageSec?: number;    // seconds since exec, from /proc/uptime + startTime
 }
 
 export interface NpuCard {
@@ -155,6 +170,8 @@ export interface HistoryPoint {
   memory: number;     // used bytes
   npu: number;        // mean NPU util %, -1 if none
   gpu: number;        // mean GPU util %, -1 if none
+  npuMem: number;     // mean NPU device memory used bytes, -1 if none
+  gpuMem: number;     // mean GPU device memory used bytes, -1 if none
   netRx: number;
   netTx: number;
   diskRead: number;   // -1 when nothing is attributable to us

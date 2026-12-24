@@ -1,4 +1,4 @@
-import * as fs from 'fs';
+import { readText } from './asyncfs';
 
 const PROC_STAT = '/proc/stat';
 const PROC_LOADAVG = '/proc/loadavg';
@@ -33,13 +33,17 @@ function parseLine(line: string): CpuLine | null {
   return { id: parts[0], user, nice, system, idle, iowait, irq, softirq, steal };
 }
 
-export function readCpuRaw(): CpuRaw {
+export async function readCpuRaw(): Promise<CpuRaw> {
   let aggregate: CpuLine | null = null;
   const cores: CpuLine[] = [];
   let load: [number, number, number] = [0, 0, 0];
 
-  try {
-    const stat = fs.readFileSync(PROC_STAT, 'utf8');
+  // Two files, independent: kick both off together and await. On a cold boot or
+  // a locked-down /proc either may be missing; readText resolves to null and we
+  // degrade to an empty result rather than throwing across the tick.
+  const [stat, la] = await Promise.all([readText(PROC_STAT), readText(PROC_LOADAVG)]);
+
+  if (stat !== null) {
     for (const line of stat.split('\n')) {
       const parsed = parseLine(line);
       if (!parsed) {
@@ -51,15 +55,11 @@ export function readCpuRaw(): CpuRaw {
         cores.push(parsed);
       }
     }
-  } catch {
-    /* /proc unavailable */
   }
 
-  try {
-    const la = fs.readFileSync(PROC_LOADAVG, 'utf8').trim().split(/\s+/);
-    load = [Number(la[0]) || 0, Number(la[1]) || 0, Number(la[2]) || 0];
-  } catch {
-    /* ignore */
+  if (la !== null) {
+    const t = la.trim().split(/\s+/);
+    load = [Number(t[0]) || 0, Number(t[1]) || 0, Number(t[2]) || 0];
   }
 
   return { aggregate, cores, load };

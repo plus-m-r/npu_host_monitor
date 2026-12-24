@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { HistoryPoint, Snapshot } from '../core/types';
 import { PanelViewState, renderHtml } from '../webview/html';
+import { ACCEL_COLUMNS, DEFAULT_ACCEL_COLUMNS, DEFAULT_PROC_COLUMNS, PROC_COLUMNS, selectCols, toColView } from '../columns';
 
 export interface PanelData {
   snapshot: Snapshot;
@@ -13,6 +14,8 @@ export type PanelRequest =
   | { type: 'toggleCard'; id: string }
   | { type: 'orderCards'; ids: string[] }
   | { type: 'resizeChart'; id: string; px: number }
+  | { type: 'resizeRows'; id: string; n: number }
+  | { type: 'configColumns' }
   | { type: 'resetLayout' };
 
 /**
@@ -24,7 +27,17 @@ export type PanelRequest =
 export class MonitorPanel {
   private panel: vscode.WebviewPanel | undefined;
   private last: PanelData | undefined;
-  private view: PanelViewState = { hidden: [], order: [], charts: {}, chartHeight: 72, processRows: 8, memoryScale: 'auto' };
+  private view: PanelViewState = {
+    hidden: [],
+    order: [],
+    charts: {},
+    rows: {},
+    chartHeight: 72,
+    processRows: 8,
+    memoryScale: 'auto',
+    processColumns: selectCols(PROC_COLUMNS, DEFAULT_PROC_COLUMNS).map(toColView),
+    accelColumns: selectCols(ACCEL_COLUMNS, DEFAULT_ACCEL_COLUMNS).map(toColView),
+  };
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly onRequest: (r: PanelRequest) => void) {}
 
@@ -71,8 +84,16 @@ export class MonitorPanel {
         this.onRequest({ type: 'resizeChart', id: msg.id, px: Number(msg.px) || 0 });
         return;
       }
+      if (msg.type === 'resizeRows' && typeof msg.id === 'string') {
+        this.onRequest({ type: 'resizeRows', id: msg.id, n: Number(msg.n) || 0 });
+        return;
+      }
       if (msg.type === 'resetLayout') {
         this.onRequest({ type: 'resetLayout' });
+        return;
+      }
+      if (msg.type === 'configColumns') {
+        this.onRequest({ type: 'configColumns' });
       }
     });
 

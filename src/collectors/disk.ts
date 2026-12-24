@@ -1,4 +1,4 @@
-import * as fs from 'fs';
+import { readText } from './asyncfs';
 import { DiskDevice } from '../core/types';
 
 const PROC_DISKSTATS = '/proc/diskstats';
@@ -28,12 +28,10 @@ export interface DiskRawEntry {
   writtenBytes: number;
 }
 
-export function readDiskRaw(): Map<string, DiskRawEntry> {
+export async function readDiskRaw(): Promise<Map<string, DiskRawEntry>> {
   const result = new Map<string, DiskRawEntry>();
-  let text: string;
-  try {
-    text = fs.readFileSync(PROC_DISKSTATS, 'utf8');
-  } catch {
+  const text = await readText(PROC_DISKSTATS);
+  if (text === null) {
     return result;
   }
   for (const line of text.split('\n')) {

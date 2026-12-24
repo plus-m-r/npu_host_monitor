@@ -2,7 +2,7 @@
   "name": "npu-monitor",
   "displayName": "NPU Host Monitor",
   "description": "Monitor NVIDIA GPU, Ascend NPU, CPU, memory, network, disks and the busiest processes of the host VS Code runs on — status bar + a customizable panel. Pure TypeScript, reads /proc and /sys, parses nvidia-smi and npu-smi.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "plusml",
   "repository": {
     "type": "git",
@@ -61,6 +61,11 @@
       {
         "command": "npuMonitor.setOutputLevel",
         "title": "Toggle verbose log",
+        "category": "Host Monitor"
+      },
+      {
+        "command": "npuMonitor.configureColumns",
+        "title": "Configure Columns...",
         "category": "Host Monitor"
       }
     ],
@@ -148,6 +153,74 @@
           "type": "boolean",
           "default": false,
           "description": "Print the top-process list into the Host Monitor output channel on every refresh. Off by default; use the 'Host Monitor: Print Top Processes' command for a one-off dump."
+        },
+        "npuMonitor.processes.columns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "pid",
+              "user",
+              "name",
+              "state",
+              "cpu",
+              "mem",
+              "rss",
+              "vsize",
+              "ppid",
+              "threads",
+              "nice",
+              "etime",
+              "swap",
+              "ioR",
+              "ioW",
+              "cmdline"
+            ]
+          },
+          "default": [
+            "pid",
+            "user",
+            "name",
+            "cpu",
+            "mem",
+            "rss"
+          ],
+          "markdownDescription": "Which columns the top-process table shows, in order. Everything except `user`/`swap` (from `/proc/<pid>/status`), `ioR`/`ioW` (from `/proc/<pid>/io`) and `cmdline` is parsed for free from the `stat` line the sampler already reads, so enabling it costs no extra I/O; the marked columns only read those files for the surviving rows and only when enabled. Easiest to edit via the **Host Monitor: Configure Columns...** command. Changing this restarts the shared sampling backend."
+        },
+        "npuMonitor.accelerators.columns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "name",
+              "health",
+              "util",
+              "aiCore",
+              "mem",
+              "memPct",
+              "hbm",
+              "sysMem",
+              "temp",
+              "power",
+              "plim",
+              "memUtil",
+              "enc",
+              "dec",
+              "fan",
+              "bus"
+            ]
+          },
+          "default": [
+            "dev",
+            "name",
+            "health",
+            "util",
+            "mem",
+            "temp",
+            "power"
+          ],
+          "markdownDescription": "Which columns the NPU/GPU table shows, in order. Vendor-only columns (`health`/`aiCore`/`hbm`/`sysMem` for NPU, `plim`/`memUtil`/`enc`/`dec`/`fan` for GPU) are skipped on the other kind automatically. For NVIDIA the enabled set drives exactly which fields are requested from `nvidia-smi --query-gpu`, so hiding a column really does reduce the CLI work. Easiest to edit via the **Host Monitor: Configure Columns...** command. Changing this restarts the shared sampling backend."
         },
         "npuMonitor.scope.mode": {
           "type": "string",

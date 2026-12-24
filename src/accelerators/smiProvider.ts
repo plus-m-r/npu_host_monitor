@@ -6,6 +6,12 @@ export interface SmiProviderOptions {
   command: string;
   /** Hard timeout per invocation, ms. */
   timeoutMs: number;
+  /**
+   * Enabled accelerator column ids. A provider whose CLI supports field
+   * selection (nvidia-smi) uses this to request only what is displayed; one
+   * that reads a fixed table (npu-smi) ignores it. Empty/undefined = defaults.
+   */
+  columns?: string[];
 }
 
 interface RunResult {
