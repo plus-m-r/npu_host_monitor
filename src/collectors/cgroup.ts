@@ -263,7 +263,25 @@ export function cgroupDirs(rel: string, root = CG_ROOT): string[] {
   return out;
 }
 
-/** The row with the smallest finite limit, or the leaf (first row) when none is set. */
+/**
+ * The chain we are allowed to consult for our own budget.
+ *
+ * Inside a private cgroup namespace every level above us is still us (the mount
+ * only shows our subtree), so the whole chain is fair game. Outside one - a
+ * plain host session - an ancestor slice also holds everybody else's
+ * processes, and the mount root is the entire machine, so only our own leaf may
+ * speak for us. An unknown path locates nothing unless the namespace already
+ * tells us the mount is ours.
+ */
+export function levelDirs(rel: string | undefined, namespaced: boolean, root = CG_ROOT): string[] {
+  if (rel === undefined) {
+    return namespaced ? [root] : [];
+  }
+  const chain = cgroupDirs(rel, root);
+  return namespaced ? chain : chain.slice(0, 1);
+}
+
+/** The row with the smallest finite limit, or the nearest row when none is set. */
 export function tightest<T>(rows: T[], limit: (r: T) => number | null): T {
   let best: T | null = null;
   let bestVal = Infinity;
@@ -277,137 +295,255 @@ export function tightest<T>(rows: T[], limit: (r: T) => number | null): T {
   return best ?? rows[0];
 }
 
-export async function readCGroup(): Promise<CGroupInfo> {
-  const [sp, namespaced] = await Promise.all([selfPaths(), initContainer()]);
-  const v2 = sp.v2 || '/';
-  const info = emptyCGroup();
-  info.path = sp.v2 || Object.values(sp.v1)[0] || '';
+/** Pick one row per level, then keep the one whose limit binds us. */
+async function tightestLevel<R>(
+  dirs: string[],
+  read: (dir: string) => Promise<R>,
+  limit: (r: R) => number | null,
+): Promise<R | null> {
+  const rows = await Promise.all(dirs.map(read));
+  return rows.length ? tightest(rows, limit) : null;
+}
 
-  // ---- cgroup v2 (unified hierarchy) ------------------------------------
-  if ((await readFirst([`${CG_ROOT}/cgroup.controllers`])) !== null) {
-    info.version = 2;
-    const dirs = cgroupDirs(v2); // leaf -> ... -> mount root
-    const leaf = dirs[0];
-
-    // Read the two limit files across the whole chain in one concurrent pass,
-    // then keep the tightest limit and the usage charged at that same level.
-    const memRows = await Promise.all(
-      dirs.map(async (d) => ({
-        d,
-        max: parseBytes(await readText(`${d}/memory.max`)),
-        cur: parseBytes(await readText(`${d}/memory.current`)),
-      })),
-    );
-    const cpuRows = await Promise.all(
-      dirs.map(async (d) => ({
-        d,
-        quota: parseCpuMax(await readText(`${d}/cpu.max`)),
-      })),
-    );
-
-    const memLevel = tightest(memRows, (r) => r.max);
-    info.memLimit = memLevel.max;
-    info.memCurrent = memLevel.cur;
-    const [memStat, swapMax, swapCur] = await Promise.all([
-      readText(`${memLevel.d}/memory.stat`),
-      readText(`${memLevel.d}/memory.swap.max`),
-      readText(`${memLevel.d}/memory.swap.current`),
-    ]);
-    info.memAnon = statValue(memStat, 'anon');
-    info.memFile = statValue(memStat, 'file');
-    info.swapLimit = parseBytes(swapMax);
-    info.swapCurrent = parseBytes(swapCur);
-
-    const cpuLevel = tightest(cpuRows, (r) => r.quota);
-    info.cpuQuota = cpuLevel.quota;
-    const cpuStat = await readText(`${cpuLevel.d}/cpu.stat`);
-    info.cpuUsageUsec = statValue(cpuStat, 'usage_usec');
-    info.cpuThrottledUsec = statValue(cpuStat, 'throttled_usec');
-
-    // cpuset.cpus.effective already intersects every ancestor, so the leaf is
-    // authoritative; walk up the chain only if the leaf exposes none.
-    info.cpuSet = parseCpuSet(await readFirst(dirs.map((d) => `${d}/cpuset.cpus.effective`)));
-
-    // Our own process set and io stay at the leaf: the root would describe the
-    // whole machine, which is precisely what must not be reported as ours.
-    info.procs = parseProcs(await readText(`${leaf}/cgroup.procs`));
-    const io = parseIoStat(await readText(`${leaf}/io.stat`));
-    if (io) {
-      info.ioRead = io.read;
-      info.ioWritten = io.written;
-    }
-    return info;
+/**
+ * cgroup v1 blkio counters, e.g. "259:2 Read 0\n259:2 Write 4096". Only Read and
+ * Write are charged: Sync/Async/Discard split the same bytes another way and
+ * Total repeats them, so summing every row would count the traffic twice.
+ */
+export function parseBlkioBytes(text: string | null): { read: number; written: number } | null {
+  if (!text) {
+    return null;
   }
+  let read = 0;
+  let written = 0;
+  let seen = false;
+  for (const line of text.split('\n')) {
+    const m = /\s(Read|Write)\s+(\d+)\s*$/.exec(line.trim());
+    if (!m) {
+      continue;
+    }
+    seen = true;
+    if (m[1] === 'Read') {
+      read += Number(m[2]);
+    } else {
+      written += Number(m[2]);
+    }
+  }
+  return seen ? { read, written } : null;
+}
 
-  // ---- cgroup v1 (separate controller mounts) ---------------------------
-  // A controller we have no line for cannot be located, and guessing the mount
-  // root would report the whole machine, so only a namespace justifies it.
-  const v1Pick = (rel: string | undefined, mount: string, file: string): Promise<string | null> =>
-    rel === undefined && !namespaced
-      ? Promise.resolve(null)
-      : readFirst(candidatePaths(rel ?? '', file, namespaced, `${CG_ROOT}/${mount}`));
-  const memRel = sp.v1.memory;
-  const cpuRel = sp.v1.cpu ?? sp.v1['cpu,cpuacct'];
-  const acctRel = sp.v1.cpuacct ?? sp.v1['cpu,cpuacct'];
-  const setRel = sp.v1.cpuset;
-  const blkRel = sp.v1.blkio ?? acctRel;
-  if (Object.keys(sp.v1).length === 0) {
+/**
+ * v1 reports `memory.memsw.*` as memory *plus* swap, so the swap figures have to
+ * be differences rather than the file's own value: a 125 GB box with a 250 GB
+ * memsw limit has a 125 GB swap budget, not a 250 GB one.
+ */
+export function memswSwap(memLimit: number | null, memswLimit: number | null): number | null {
+  if (memswLimit === null) {
+    return null;
+  }
+  return memLimit === null ? memswLimit : Math.max(0, memswLimit - memLimit);
+}
+
+/**
+ * Where to look for our own cgroup. {@link readCGroup} fills this in from the
+ * live system; a test can point it at a fixture tree, which is the only way to
+ * pin the chain rules for layouts this particular machine does not have.
+ */
+export interface CGroupSource {
+  /** The cgroup mount to read: `/sys/fs/cgroup`, or the hierarchy root under v1. */
+  root: string;
+  /** Our path(s), as reported by /proc/self/cgroup. */
+  self: { v2: string; v1: Record<string, string> };
+  /** True when the mount is namespaced, i.e. only shows our own subtree. */
+  namespaced: boolean;
+  /** True for a unified (v2) hierarchy, false for the per-controller v1 layout. */
+  unified: boolean;
+}
+
+export async function readCGroup(): Promise<CGroupInfo> {
+  const [self, namespaced, controllers] = await Promise.all([
+    selfPaths(),
+    initContainer(),
+    readFirst([`${CG_ROOT}/cgroup.controllers`]),
+  ]);
+  return readCGroups({ root: CG_ROOT, self, namespaced, unified: controllers !== null });
+}
+
+/**
+ * Design pattern: Strategy, selected by the hierarchy actually mounted here.
+ *
+ * v1 and v2 answer the same two questions out of completely different files,
+ * and every past bug in this module came from one layout's file name, unit or
+ * namespace rule leaking into the other, so the answers live apart and share only
+ * the pure helpers above.
+ */
+export async function readCGroups(src: CGroupSource): Promise<CGroupInfo> {
+  return src.unified ? readUnified(src) : readLegacy(src);
+}
+
+/** Which cgroup we are, as far as the mount can tell, plus "nothing found". */
+function baseInfo(src: CGroupSource): CGroupInfo {
+  const info = emptyCGroup();
+  info.path = src.self.v2 || Object.values(src.self.v1)[0] || '';
+  return info;
+}
+
+// Two questions, two different answers, and mixing them is what makes a
+// container report either the host or nothing:
+//  - the *budget* is the tightest finite limit anywhere on our level chain,
+//    because the kernel enforces every ancestor's limit on us;
+//  - the *usage* belongs to the nearest level that reports it, because a
+//    higher level also counts processes that are not ours.
+
+/** cgroup v2 (unified hierarchy): one directory, the files sit in it directly. */
+async function readUnified(src: CGroupSource): Promise<CGroupInfo> {
+  const { root, namespaced } = src;
+  const v2 = src.self.v2 || '/';
+  const info = baseInfo(src);
+  info.version = 2;
+  const dirs = levelDirs(v2, namespaced, root); // leaf -> ... -> mount root, gated
+
+  const mem = await tightestLevel(dirs, async (d) => ({
+    max: parseBytes(await readText(`${d}/memory.max`)),
+  }), (r) => r.max);
+  info.memLimit = mem ? mem.max : null;
+
+  const swap = await tightestLevel(dirs, async (d) => ({
+    max: parseBytes(await readText(`${d}/memory.swap.max`)),
+  }), (r) => r.max);
+  info.swapLimit = swap ? swap.max : null;
+
+  const cpu = await tightestLevel(dirs, async (d) => ({
+    quota: parseCpuMax(await readText(`${d}/cpu.max`)),
+  }), (r) => r.quota);
+  info.cpuQuota = cpu ? cpu.quota : null;
+
+  const [memCurrent, memStat, swapCurrent, cpuStat] = await Promise.all([
+    readFirst(dirs.map((d) => `${d}/memory.current`)),
+    readFirst(dirs.map((d) => `${d}/memory.stat`)),
+    readFirst(dirs.map((d) => `${d}/memory.swap.current`)),
+    readFirst(dirs.map((d) => `${d}/cpu.stat`)),
+  ]);
+  info.memCurrent = parseBytes(memCurrent);
+  info.memAnon = statValue(memStat, 'anon');
+  info.memFile = statValue(memStat, 'file');
+  info.swapCurrent = parseBytes(swapCurrent);
+  info.cpuUsageUsec = statValue(cpuStat, 'usage_usec');
+  info.cpuThrottledUsec = statValue(cpuStat, 'throttled_usec');
+
+  // cpuset.cpus.effective already intersects every ancestor, so the leaf is
+  // authoritative; walk up the chain only if the leaf exposes none.
+  info.cpuSet = parseCpuSet(await readFirst(dirs.map((d) => `${d}/cpuset.cpus.effective`)));
+
+  // Our own process set and io stay at the leaf: the root would describe the
+  // whole machine, which is precisely what must not be reported as ours.
+  const leaf = dirs[0] ?? root;
+  info.procs = parseProcs(await readText(`${leaf}/cgroup.procs`));
+  const io = parseIoStat(await readText(`${leaf}/io.stat`));
+  if (io) {
+    info.ioRead = io.read;
+    info.ioWritten = io.written;
+  }
+  return info;
+}
+
+/**
+ * cgroup v1 (separate controller mounts). A controller we have no line for
+ * cannot be located at all: guessing the mount root would report the whole
+ * machine, so only a namespace justifies it.
+ */
+async function readLegacy(src: CGroupSource): Promise<CGroupInfo> {
+  const { root, namespaced } = src;
+  const info = baseInfo(src);
+  if (Object.keys(src.self.v1).length === 0) {
     return info;
   }
   info.version = 1;
-  const memPick = (file: string) => v1Pick(memRel, 'memory', file);
-  const [memLim, memUsage, memstat, memswLim, memsw, cpuQuotaR, cpuPeriodR, cpusetV1, usageNs, procsV1, blk] = await Promise.all([
-    memPick('memory.limit_in_bytes'),
-    memPick('memory.usage_in_bytes'),
-    memPick('memory.stat'),
-    memPick('memory.memsw.limit_in_bytes'),
-    memPick('memory.memsw.usage_in_bytes'),
-    v1Pick(cpuRel, 'cpu', 'cpu.cfs_quota_us'),
-    v1Pick(cpuRel, 'cpu', 'cpu.cfs_period_us'),
-    v1Pick(setRel, 'cpuset', 'cpuset.cpus'),
-    v1Pick(acctRel, 'cpuacct', 'cpuacct.usage'),
-    memPick('cgroup.procs'),
-    v1Pick(blkRel, 'blkio', 'blkio.io_service_recursive'),
+  const memRel = src.self.v1.memory;
+  const cpuRel = src.self.v1.cpu ?? src.self.v1['cpu,cpuacct'];
+  const acctRel = src.self.v1.cpuacct ?? src.self.v1['cpu,cpuacct'];
+  const setRel = src.self.v1.cpuset;
+  const blkRel = src.self.v1.blkio ?? acctRel;
+  const memDirs = levelDirs(memRel, namespaced, `${root}/memory`);
+  const cpuDirs = levelDirs(cpuRel, namespaced, `${root}/cpu`);
+  const acctDirs = levelDirs(acctRel, namespaced, `${root}/cpuacct`);
+  const setDirs = levelDirs(setRel, namespaced, `${root}/cpuset`);
+  // Leaf-scoped attributes: without a path from /proc/self/cgroup there is
+  // nothing to read, because on a host the mount root is everybody's.
+  const leafFiles = (rel: string | undefined, mount: string, files: string[]): Promise<string | null> =>
+    rel === undefined && !namespaced
+      ? Promise.resolve(null)
+      : readFirst(files.flatMap((f) => candidatePaths(rel ?? '', f, namespaced, mount)));
+
+  // One row per memory level. v1 keeps the plain limit and the memory+swap limit
+  // in separate files, and each of them binds wherever it is tightest: swap is
+  // their difference, so the difference has to be taken between the two *binding*
+  // values, not between the two files of one level - a runtime may cap memory on
+  // a parent slice and the combined amount on the container itself.
+  const memRows = await Promise.all(
+    memDirs.map(async (d) => {
+      const [lim, memsw] = await Promise.all([
+        readText(`${d}/memory.limit_in_bytes`),
+        readText(`${d}/memory.memsw.limit_in_bytes`),
+      ]);
+      return { mem: parseBytes(lim), memsw: parseBytes(memsw) };
+    }),
+  );
+  const memLimit = memRows.length ? tightest(memRows, (r) => r.mem).mem : null;
+  const memswLimit = memRows.length ? tightest(memRows, (r) => r.memsw).memsw : null;
+  // cpuacct is a different mount, so the CPU counters are read from the level of
+  // their own chain rather than from the cpu mount we took the quota at.
+  const cpuQuota = await tightestLevel(
+    cpuDirs,
+    async (d) => {
+      const [quota, period] = await Promise.all([
+        readText(`${d}/cpu.cfs_quota_us`),
+        readText(`${d}/cpu.cfs_period_us`),
+      ]);
+      return { d, quota: parseCpuMax(`${(quota ?? 'max').trim()} ${(period ?? '0').trim()}`) };
+    },
+    (r) => r.quota,
+  );
+
+  const [memUsage, memstat, memswUsage, acctUsage, cpuStatV1, cpusetV1, procsV1, blk] = await Promise.all([
+    readFirst(memDirs.map((d) => `${d}/memory.usage_in_bytes`)),
+    readFirst(memDirs.map((d) => `${d}/memory.stat`)),
+    readFirst(memDirs.map((d) => `${d}/memory.memsw.usage_in_bytes`)),
+    readFirst(acctDirs.map((d) => `${d}/cpuacct.usage`)),
+    readFirst(cpuDirs.map((d) => `${d}/cpu.stat`)),
+    readFirst(setDirs.map((d) => `${d}/cpuset.cpus`)),
+    // Our own process set and io: the leaf, or the mount when the leaf is the
+    // mount, and never an ancestor that also holds somebody else.
+    leafFiles(memRel, `${root}/memory`, ['cgroup.procs']),
+    leafFiles(blkRel, `${root}/blkio`, [
+      'blkio.throttle.io_service_bytes_recursive',
+      'blkio.throttle.io_service_bytes',
+    ]),
   ]);
-  info.memLimit = parseBytes(memLim);
+
+  info.memLimit = memLimit;
+  info.swapLimit = memswSwap(memLimit, memswLimit);
   info.memCurrent = parseBytes(memUsage);
   info.memFile = statValue(memstat, 'total_cache');
   info.memAnon = statValue(memstat, 'total_rss');
-  info.swapLimit = parseBytes(memswLim);
-  // v1 reports memsw as a combined total, so swap usage is the difference.
-  const memswBytes = parseBytes(memsw);
+  // v1 reports memsw usage as a combined total, so swap usage is the difference.
+  const memswBytes = parseBytes(memswUsage);
   if (memswBytes !== null && info.memCurrent !== null) {
     info.swapCurrent = Math.max(0, memswBytes - info.memCurrent);
   }
 
-  const quota = parseBytes(cpuQuotaR);
-  const period = parseBytes(cpuPeriodR);
-  if (quota && period) {
-    info.cpuQuota = quota / period;
-  }
+  info.cpuQuota = cpuQuota ? cpuQuota.quota : null;
+  const usageNs = parseBytes(acctUsage);
+  info.cpuUsageUsec = usageNs !== null ? Math.floor(usageNs / 1000) : null;
+  // v1 names the throttling counter throttled_time and reports it in ns.
+  const throttledNs = statValue(cpuStatV1, 'throttled_time');
+  info.cpuThrottledUsec = throttledNs !== null ? Math.floor(throttledNs / 1000) : null;
   info.cpuSet = parseCpuSet(cpusetV1);
-  const usageNsBytes = parseBytes(usageNs);
-  info.cpuUsageUsec = usageNsBytes !== null ? Math.floor(usageNsBytes / 1000) : null;
   info.procs = parseProcs(procsV1);
-  // v1 blkio reports "device Read|Write bytes" lines per controller file.
-  if (blk) {
-    let read = 0;
-    let written = 0;
-    for (const line of blk.split('\n')) {
-      const m = /\s(\d+)\s+(\d+)$/.exec(line.trim());
-      if (!m) {
-        continue;
-      }
-      if (m[1] === 'Read') {
-        read += Number(m[2]);
-      } else if (m[1] === 'Write') {
-        written += Number(m[2]);
-      }
-    }
-    if (read || written) {
-      info.ioRead = read;
-      info.ioWritten = written;
-    }
+  const io = parseBlkioBytes(blk);
+  if (io) {
+    info.ioRead = io.read;
+    info.ioWritten = io.written;
   }
   return info;
 }

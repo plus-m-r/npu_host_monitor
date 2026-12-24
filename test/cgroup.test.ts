@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import {
   CGroupInfo,
@@ -12,11 +13,15 @@ import {
   containerMemory,
   emptyCGroup,
   inContainer,
+  levelDirs,
+  memswSwap,
+  parseBlkioBytes,
   parseCpuMax,
   parseCpuSet,
   parseIoStat,
   parseSelfCgroup,
   readCGroup,
+  readCGroups,
   resolveScope,
   tightest,
 } from '../src/collectors/cgroup';
@@ -82,25 +87,204 @@ test('cgroupDirs walks leaf -> ancestors -> mount root', () => {
   assert.deepEqual(cgroupDirs('/', '/sys/fs/cgroup'), ['/sys/fs/cgroup']);
 });
 
-test('tightest picks the binding limit on an ancestor, not the leaf', () => {
-  // The leaf is unlimited ("max" -> null); the pod slice 6 rows up imposes 125 GB.
-  const rows = [
-    { d: '/leaf', max: null, cur: 1 },
-    { d: '/pod', max: 125 * GiB, cur: 40 * GiB },
-    { d: '/root', max: null, cur: 999 },
-  ];
-  const level = tightest(rows, (r) => r.max);
-  assert.equal(level.d, '/pod', 'the ancestor that actually limits us');
-  assert.equal(level.max, 125 * GiB);
-  assert.equal(level.cur, 40 * GiB, 'usage is charged at the same level as the limit');
+test('tightest keeps the level that binds us, the nearest one when none does', () => {
+  // The leaf is unlimited ("max" -> null); two levels up something imposes 125 GB.
+  const rows = [{ d: '/leaf', max: null }, { d: '/pod', max: 125 * GiB }, { d: '/root', max: null }];
+  assert.equal(tightest(rows, (r) => r.max).d, '/pod');
 
   // When nothing is limited, fall back to the leaf (never the whole-machine root).
-  const none = [{ d: '/leaf', max: null, cur: 5 }, { d: '/root', max: null, cur: 999 }];
+  const none = [{ d: '/leaf', max: null }, { d: '/root', max: null }];
   assert.equal(tightest(none, (r) => r.max).d, '/leaf');
 
   // The tightest of several finite limits wins.
   const two = [{ d: '/a', max: 8 * GiB }, { d: '/b', max: 4 * GiB }];
   assert.equal(tightest(two, (r) => r.max).d, '/b');
+});
+
+test('levelDirs walks ancestors only inside a cgroup namespace', () => {
+  const chain = levelDirs('/kubepods.slice/podX.slice/app.scope', true, CG_ROOT);
+  assert.deepEqual(chain, [
+    `${CG_ROOT}/kubepods.slice/podX.slice/app.scope`,
+    `${CG_ROOT}/kubepods.slice/podX.slice`,
+    `${CG_ROOT}/kubepods.slice`,
+    CG_ROOT,
+  ]);
+
+  // On a host every level above us also holds other people's processes, so only
+  // our own leaf may speak for us.
+  assert.deepEqual(levelDirs('/user.slice/user-1000.slice/app.scope', false, CG_ROOT), [
+    `${CG_ROOT}/user.slice/user-1000.slice/app.scope`,
+  ]);
+
+  // No path at all: a namespaced mount is us, an unnamespaced one is everybody.
+  assert.deepEqual(levelDirs(undefined, true, CG_ROOT), [CG_ROOT]);
+  assert.deepEqual(levelDirs(undefined, false, CG_ROOT), []);
+});
+
+test('parseBlkioBytes charges Read and Write, not the same bytes again', () => {
+  const text = [
+    '259:2 Read 4096',
+    '259:2 Write 8192',
+    '259:2 Sync 4096',
+    '259:2 Async 8192',
+    '259:2 Total 12288',
+    '8:0 Read 1024',
+  ].join('\n');
+  // Sync/Async split the same traffic and Total repeats it; summing rows double counts.
+  assert.deepEqual(parseBlkioBytes(text), { read: 5120, written: 8192 });
+  assert.equal(parseBlkioBytes('259:2 Discard 0'), null, 'nothing we charge');
+  assert.equal(parseBlkioBytes(''), null);
+  assert.equal(parseBlkioBytes(null), null);
+});
+
+test('memswSwap turns a combined v1 limit into a swap budget', () => {
+  assert.equal(memswSwap(125 * GiB, 250 * GiB), 125 * GiB, 'memsw counts memory *and* swap');
+  assert.equal(memswSwap(250 * GiB, 250 * GiB), 0, 'no swap headroom at all');
+  assert.equal(memswSwap(null, 250 * GiB), 250 * GiB, 'with no memory ceiling, memsw is the answer');
+  assert.equal(memswSwap(125 * GiB, null), null, 'no memsw file means swap is not accounted');
+});
+
+// The layouts below are fabricated on purpose: the machine running the tests has
+// exactly one cgroup layout, and every bug these rules encode lives in one of the
+// others. `fixture` writes a cgroup tree, `readCGroups` then reads it as if it
+// were /sys/fs/cgroup.
+function fixture(files: Record<string, string>): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'npu-cg-'));
+  for (const [rel, content] of Object.entries(files)) {
+    const file = path.join(root, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+  return root;
+}
+
+test('v2 finds a limit set on a parent slice and keeps the usage as ours', async () => {
+  const leaf = 'kubepods.slice/kubepods-besteffort.slice/podX.slice/app.scope';
+  const root = fixture({
+    // The budget was imposed by the runtime three levels up; our own cgroup says
+    // "max", which is precisely what used to be read as "the whole machine is ours".
+    'kubepods.slice/memory.max': String(32 * GiB),
+    [`${leaf}/memory.max`]: 'max',
+    [`${leaf}/cpu.max`]: 'max 100000',
+    'kubepods.slice/kubepods-besteffort.slice/podX.slice/cpu.max': '200000 100000',
+    // Usage exists at both levels: ours is the leaf, the ancestor also counts neighbours.
+    [`${leaf}/memory.current`]: String(4 * GiB),
+    'kubepods.slice/memory.current': String(900 * GiB),
+    [`${leaf}/memory.stat`]: `anon ${3 * GiB}\nfile ${1 * GiB}\n`,
+    [`${leaf}/cpu.stat`]: 'usage_usec 5000000\nthrottled_usec 250000\n',
+    // Only the ancestor is delegated for io and processes: neither may be adopted.
+    'kubepods.slice/io.stat': '259:0 rbytes=999999 wbytes=999999 rios=1 wios=1\n',
+    'kubepods.slice/cgroup.procs': '1\n2\n3\n',
+    [`${leaf}/cgroup.procs`]: '41\n42\n',
+    'kubepods.slice/cpuset.cpus.effective': '0-3',
+  });
+  const g = await readCGroups({
+    root,
+    self: parseSelfCgroup(`0::/kubepods.slice/kubepods-besteffort.slice/podX.slice/app.scope\n`),
+    namespaced: true,
+    unified: true,
+  });
+  assert.equal(g.version, 2);
+  assert.equal(g.memLimit, 32 * GiB, 'the ancestor limit binds us');
+  assert.equal(g.memCurrent, 4 * GiB, 'usage comes from the nearest level, not the ancestor');
+  assert.equal(g.cpuQuota, 2);
+  assert.equal(g.cpuUsageUsec, 5_000_000);
+  assert.equal(g.cpuThrottledUsec, 250_000);
+  assert.equal(g.memAnon, 3 * GiB);
+  assert.equal(g.memFile, 1 * GiB);
+  assert.deepEqual(g.procs, [41, 42], 'the process set stays ours');
+  assert.equal(g.ioRead, null, 'an ancestor io.stat is not our traffic');
+  assert.deepEqual(g.cpuSet, [0, 1, 2, 3], 'cpuset.cpus.effective is already intersected');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('v2 on a host never adopts the unified root as its own budget', async () => {
+  const root = fixture({
+    'memory.max': String(1004 * GiB),
+    'memory.current': String(700 * GiB),
+    'cpu.max': '4000000 100000',
+    'cgroup.procs': '1\n2\n3\n',
+    'io.stat': '259:0 rbytes=26214400 wbytes=0 rios=1 wios=0\n',
+    // Our own session scope has nothing delegated.
+    'user.slice/user-1000.slice/app.scope/memory.max': 'max',
+  });
+  const g = await readCGroups({
+    root,
+    self: parseSelfCgroup('0::/user.slice/user-1000.slice/app.scope\n'),
+    namespaced: false,
+    unified: true,
+  });
+  assert.equal(g.version, 2);
+  assert.equal(g.memLimit, null, 'the machine limit is not our limit');
+  assert.equal(g.cpuQuota, null);
+  assert.equal(g.memCurrent, null, 'the machine total is not our usage');
+  assert.equal(g.procs, null, 'the machine process list is not ours');
+  assert.equal(g.ioRead, null);
+  assert.equal(resolveScope(g, 64, 1004 * GiB).confined, false, 'so this stays a host session');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('v1 reads per-controller mounts, combined memsw and real blkio files', async () => {
+  // Our own cgroup, and the limit that was set one level above it.
+  const rel = '/docker/abc';
+  const unlimited = String(2 ** 63 - 4096);
+  const root = fixture({
+    'memory/docker/memory.limit_in_bytes': String(8 * GiB),
+    'memory/docker/abc/memory.limit_in_bytes': unlimited,
+    'memory/docker/abc/memory.memsw.limit_in_bytes': String(16 * GiB),
+    'memory/docker/memory.usage_in_bytes': String(7 * GiB),
+    'memory/docker/abc/memory.usage_in_bytes': String(3 * GiB),
+    'memory/docker/abc/memory.memsw.usage_in_bytes': String(3500 * 1024 * 1024),
+    'memory/docker/abc/memory.stat': `total_rss ${2 * GiB}\ntotal_cache ${1 * GiB}\n`,
+    'memory/docker/cgroup.procs': '1\n2\n3\n4\n',
+    'memory/docker/abc/cgroup.procs': '41\n42\n',
+    'cpu/docker/cpu.cfs_quota_us': '800000',
+    'cpu/docker/cpu.cfs_period_us': '100000',
+    'cpu/docker/abc/cpu.cfs_quota_us': '-1',
+    'cpu/docker/abc/cpu.stat': 'nr_periods 100\nthrottled_time 5000000000\n',
+    'cpuacct/docker/abc/cpuacct.usage': '1234567890',
+    'cpuset/docker/abc/cpuset.cpus': '0-3',
+    // The v1 io file is named blkio.throttle.io_service_bytes and reads "MAJ:MIN Read N".
+    'blkio/docker/abc/blkio.throttle.io_service_bytes': '259:2 Read 4096\n259:2 Write 8192\n259:2 Total 12288\n',
+  });
+  const g = await readCGroups({
+    root,
+    self: parseSelfCgroup(
+      [`4:memory:${rel}`, `3:cpu,cpuacct:${rel}`, `2:cpuset:${rel}`, `1:blkio:${rel}`].join('\n'),
+    ),
+    namespaced: true,
+    unified: false,
+  });
+  assert.equal(g.version, 1);
+  assert.equal(g.memLimit, 8 * GiB, 'the parent limit binds an unlimited container cgroup');
+  assert.equal(g.memCurrent, 3 * GiB);
+  assert.equal(g.swapLimit, 8 * GiB, 'memsw 16 GB minus the 8 GB memory limit');
+  assert.equal(g.swapCurrent, 428 * 1024 * 1024, 'combined usage minus memory usage');
+  assert.equal(g.cpuQuota, 8);
+  assert.equal(g.cpuUsageUsec, 1_234_567, 'cpuacct.usage is ns');
+  assert.equal(g.cpuThrottledUsec, 5_000_000, 'throttled_time is ns too');
+  assert.deepEqual(g.cpuSet, [0, 1, 2, 3]);
+  assert.deepEqual(g.procs, [41, 42]);
+  assert.equal(g.ioRead, 4096);
+  assert.equal(g.ioWritten, 8192);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('v1 without a controller line reads nothing rather than the mount', async () => {
+  const root = fixture({
+    'memory/memory.limit_in_bytes': String(8 * GiB),
+    'memory/cgroup.procs': '1\n2\n3\n',
+    'blkio/blkio.throttle.io_service_bytes': '259:2 Read 4096\n259:2 Write 8192\n',
+  });
+  // A controller we have no line for cannot be located at all: guessing its mount
+  // root would report the whole machine. (A line of "/" is the other case: there
+  // the mount genuinely is our own cgroup, which is what candidatePaths encodes.)
+  const g = await readCGroups({ root, self: parseSelfCgroup('1:cpuset:/\n'), namespaced: false, unified: false });
+  assert.equal(g.version, 1);
+  assert.equal(g.memLimit, null, 'no memory line means no memory controller to read');
+  assert.equal(g.ioRead, null, 'no blkio line means no io to attribute');
+  assert.equal(g.procs, null);
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 test('candidatePaths never lets a host read the root cgroup as its own', () => {
@@ -271,6 +455,7 @@ test('Sampler always emits a usable scope, host or confined', { skip: !hasProc }
       scopeMode: 'auto',
       processColumns: ['pid', 'name', 'cpu', 'mem'],
       accelColumns: [],
+      shareSamples: false,
     },
     (s) => snaps.push(s),
   );
@@ -304,6 +489,7 @@ test('a confined snapshot blanks disk io when the cgroup accounts none', { skip:
       scopeMode: 'container',
       processColumns: ['pid', 'name', 'cpu', 'mem'],
       accelColumns: [],
+      shareSamples: false,
     },
     (s) => snaps.push(s),
   );
@@ -336,6 +522,7 @@ test('scopeMode host suppresses cgroup accounting entirely', { skip: !hasProc },
       scopeMode: 'host',
       processColumns: ['pid', 'name', 'cpu', 'mem'],
       accelColumns: [],
+      shareSamples: false,
     },
     (s) => snaps.push(s),
   );

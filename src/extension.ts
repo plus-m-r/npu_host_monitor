@@ -1,10 +1,9 @@
 import * as vscode from 'vscode';
 import { HistoryPoint, Snapshot } from './core/types';
-import { SamplerOptions } from './core/sampler';
+import { Sampler, SamplerOptions } from './core/sampler';
 import { ItemKind, StatusBar } from './ui/statusBar';
 import { MonitorPanel, PanelRequest } from './ui/panelView';
 import { bytes } from './ui/format';
-import { MonitorRole, MonitorService, monitorSocketPath } from './ipc/service';
 import { ACCEL_COLUMNS, ColDef, DEFAULT_ACCEL_COLUMNS, DEFAULT_PROC_COLUMNS, PROC_COLUMNS, selectCols, toColView } from './columns';
 
 const NS = 'npuMonitor';
@@ -19,7 +18,7 @@ interface Settings {
   npuCommand: string;
   gpuEnabled: boolean;
   gpuCommand: string;
-  shareBackend: boolean;
+  shareSamples: boolean;
   processTop: number;
   logProcesses: boolean;
   memoryScale: 'auto' | 'total';
@@ -39,28 +38,54 @@ interface Layout {
   rows: Record<string, number>;
 }
 
+/**
+ * What a setting means when the user has not set it. Stated once: the config
+ * reads below and the fallback in {@link readSettingsSafe} both take their values
+ * from here, so adding a setting cannot silently give it two defaults.
+ */
+const DEFAULTS: Settings = {
+  refreshInterval: 2,
+  items: [],
+  alignLeft: false,
+  historyPoints: 180,
+  npuEnabled: true,
+  npuCommand: 'npu-smi',
+  gpuEnabled: true,
+  gpuCommand: 'nvidia-smi',
+  shareSamples: true,
+  processTop: 8,
+  logProcesses: false,
+  memoryScale: 'auto',
+  scopeMode: 'auto',
+  chartHeight: 72,
+  processColumns: DEFAULT_PROC_COLUMNS.slice(),
+  accelColumns: DEFAULT_ACCEL_COLUMNS.slice(),
+};
+
 function readSettings(): Settings {
   const c = vscode.workspace.getConfiguration(NS);
   const items = (c.get<string[]>('statusBar.items') || []).filter(
     (i): i is ItemKind => ['npu', 'gpu', 'cpu', 'memory', 'temp', 'net', 'disk'].includes(i),
   );
   return {
-    refreshInterval: clamp(c.get<number>('refreshInterval', 2), 0.5, 60),
+    refreshInterval: clamp(c.get<number>('refreshInterval', DEFAULTS.refreshInterval), 0.5, 60),
     items,
     alignLeft: c.get<string>('statusBar.alignment', 'right') === 'left',
-    historyPoints: clampInt(c.get<number>('history.points', 180), 0, 100000),
-    npuEnabled: c.get<boolean>('npu.enabled', true),
-    npuCommand: c.get<string>('npu.command', 'npu-smi') || 'npu-smi',
-    gpuEnabled: c.get<boolean>('gpu.enabled', true),
-    gpuCommand: c.get<string>('gpu.command', 'nvidia-smi') || 'nvidia-smi',
-    shareBackend: c.get<boolean>('shareBackend', true),
-    processTop: clampInt(c.get<number>('processes.top', 8), 0, 200),
-    logProcesses: c.get<boolean>('processes.log', false),
-    memoryScale: c.get<string>('memory.chartScale', 'auto') === 'total' ? 'total' : 'auto',
-    scopeMode: normalizeScope(c.get<string>('scope.mode', 'auto')),
-    chartHeight: clampInt(c.get<number>('panel.chartHeight', 72), 24, 600),
-    processColumns: normalizeColumns(c.get<string[]>('processes.columns'), PROC_COLUMNS, DEFAULT_PROC_COLUMNS),
-    accelColumns: normalizeColumns(c.get<string[]>('accelerators.columns'), ACCEL_COLUMNS, DEFAULT_ACCEL_COLUMNS),
+    historyPoints: clampInt(c.get<number>('history.points', DEFAULTS.historyPoints), 0, 100000),
+    npuEnabled: c.get<boolean>('npu.enabled', DEFAULTS.npuEnabled),
+    npuCommand: c.get<string>('npu.command', DEFAULTS.npuCommand) || DEFAULTS.npuCommand,
+    gpuEnabled: c.get<boolean>('gpu.enabled', DEFAULTS.gpuEnabled),
+    gpuCommand: c.get<string>('gpu.command', DEFAULTS.gpuCommand) || DEFAULTS.gpuCommand,
+    // `shareBackend` is the retired name of the same idea: windows cooperating
+    // instead of duplicating work. Read it so an existing setting keeps working.
+    shareSamples: c.get<boolean>('shareSamples', c.get<boolean>('shareBackend', DEFAULTS.shareSamples)),
+    processTop: clampInt(c.get<number>('processes.top', DEFAULTS.processTop), 0, 200),
+    logProcesses: c.get<boolean>('processes.log', DEFAULTS.logProcesses),
+    memoryScale: c.get<string>('memory.chartScale', DEFAULTS.memoryScale) === 'total' ? 'total' : 'auto',
+    scopeMode: normalizeScope(c.get<string>('scope.mode', DEFAULTS.scopeMode)),
+    chartHeight: clampInt(c.get<number>('panel.chartHeight', DEFAULTS.chartHeight), 24, 600),
+    processColumns: normalizeColumns(c.get<string[]>('processes.columns'), PROC_COLUMNS, DEFAULTS.processColumns),
+    accelColumns: normalizeColumns(c.get<string[]>('accelerators.columns'), ACCEL_COLUMNS, DEFAULTS.accelColumns),
   };
 }
 
@@ -91,6 +116,10 @@ function toSamplerOptions(s: Settings): SamplerOptions {
     scopeMode: s.scopeMode,
     processColumns: s.processColumns,
     accelColumns: s.accelColumns,
+    shareSamples: s.shareSamples,
+    // The walk behind the Top Processes card is the most expensive read of a tick,
+    // and this window is the only one that knows whether anybody can see it.
+    processesWanted: () => (panel?.showsProcesses ?? false) || s.logProcesses,
   };
 }
 
@@ -101,12 +130,10 @@ function clampInt(v: number, lo: number, hi: number): number {
   return Math.round(clamp(v, lo, hi));
 }
 
-let service: MonitorService | undefined;
+let sampler: Sampler | undefined;
 let statusBar: StatusBar | undefined;
 let panel: MonitorPanel | undefined;
 let lastSnapshot: Snapshot | undefined;
-let lastHistory: HistoryPoint[] = [];
-let role: MonitorRole | undefined;
 let output: vscode.OutputChannel | undefined;
 let verbose = false;
 let settings: Settings = readSettingsSafe();
@@ -117,24 +144,11 @@ function readSettingsSafe(): Settings {
   try {
     return readSettings();
   } catch {
-    return {
-      refreshInterval: 2,
-      items: [],
-      alignLeft: false,
-      historyPoints: 180,
-      npuEnabled: true,
-      npuCommand: 'npu-smi',
-      gpuEnabled: true,
-      gpuCommand: 'nvidia-smi',
-      shareBackend: true,
-      processTop: 8,
-      logProcesses: false,
-      memoryScale: 'auto',
-      scopeMode: 'auto',
-      chartHeight: 72,
-      processColumns: DEFAULT_PROC_COLUMNS.slice(),
-      accelColumns: DEFAULT_ACCEL_COLUMNS.slice(),
-    };
+    // A configuration we cannot read must not cost the window its numbers, so
+    // this degrades to the defaults rather than to an empty panel. The column
+    // lists are copied: they end up handed to the sampler, which must not be
+    // able to edit the module's own defaults.
+    return { ...DEFAULTS, processColumns: DEFAULTS.processColumns.slice(), accelColumns: DEFAULTS.accelColumns.slice() };
   }
 }
 
@@ -147,26 +161,32 @@ export function activate(context: vscode.ExtensionContext): void {
 
   settings = readSettings();
   statusBar.applyConfig(settings.items, settings.alignLeft);
-  startService(settings);
+  startSampler(settings);
 
   context.subscriptions.push(
     output,
-    { dispose: () => service?.dispose() },
+    { dispose: () => sampler?.stop() },
     { dispose: () => statusBar?.dispose() },
     { dispose: () => panel?.dispose() },
     vscode.commands.registerCommand(`${NS}.open`, () => {
       panel?.open();
       applyView();
+      // The card was skipped while the panel was closed; seed the counters now so
+      // the ranking is filled by the next tick instead of one interval later.
+      void sampler?.refreshWithProcesses();
     }),
     vscode.commands.registerCommand(`${NS}.refresh`, () => {
-      service?.refresh();
-      if (lastSnapshot) {
-        push(lastSnapshot, lastHistory);
-      }
+      void sampler?.refreshNow();
     }),
-    vscode.commands.registerCommand(`${NS}.printProcesses`, () => {
+    vscode.commands.registerCommand(`${NS}.printProcesses`, async () => {
+      // With the panel closed the last snapshot deliberately holds no process
+      // rows, so ask this tick to walk /proc once. The first walk can only seed
+      // the counters; the ranking needs a previous sample to compare against.
+      await sampler?.refreshWithProcesses();
       if (!lastSnapshot || !lastSnapshot.processes.length) {
-        void vscode.window.showInformationMessage('Host Monitor: no process samples yet.');
+        void vscode.window.showInformationMessage(
+          'Host Monitor: process counters seeded, run the command again for the ranking.',
+        );
         return;
       }
       output?.clear();
@@ -193,10 +213,10 @@ export function activate(context: vscode.ExtensionContext): void {
       const prev = settings;
       settings = next;
       applyView();
-      // Sampling settings live in the backend; restart the shared service so a
-      // (possibly new) owner picks them up.
+      // Sampling settings change what a tick costs, so rebuild this window's
+      // sampler; other windows pick up their own copy of the same settings.
       if (samplingChanged(prev, next)) {
-        restartService(next);
+        startSampler(next);
       }
     }),
   );
@@ -273,7 +293,6 @@ function applyView(): void {
     charts: layout.charts,
     rows: layout.rows,
     chartHeight: settings.chartHeight,
-    role,
     processRows: settings.processTop,
     memoryScale: settings.memoryScale,
     processColumns: selectCols(PROC_COLUMNS, settings.processColumns).map(toColView),
@@ -360,42 +379,26 @@ function samplingChanged(a: Settings, b: Settings): boolean {
     b.gpuCommand !== a.gpuCommand ||
     b.processTop !== a.processTop ||
     b.scopeMode !== a.scopeMode ||
-    b.shareBackend !== a.shareBackend ||
+    b.shareSamples !== a.shareSamples ||
     b.processColumns.join(',') !== a.processColumns.join(',') ||
     b.accelColumns.join(',') !== a.accelColumns.join(',')
   );
 }
 
 /**
- * Socket path: shared per user/host by default so multiple VS Code windows on
- * the same host reuse one backend; when sharing is disabled a pid-suffixed path
- * makes every window bind its own socket and thus run its own sampler.
+ * This window's own sampler. Sampling settings are read per window, so a change
+ * simply rebuilds it; there is nothing to re-elect and no other window is
+ * involved, which is why closing or wedging one window cannot stop another.
  */
-function resolveSocketPath(s: Settings): string {
-  const base = monitorSocketPath();
-  return s.shareBackend ? base : `${base}-${process.pid}`;
-}
-
-function startService(s: Settings): void {
-  service = new MonitorService(resolveSocketPath(s), toSamplerOptions(s), {
-    onUpdate: (snap, history) => {
-      lastSnapshot = snap;
-      lastHistory = history;
-      push(snap, history);
-    },
-    onRole: (r) => {
-      role = r;
-      applyView();
-      output?.appendLine(r === 'owner' ? 'role: backend (sampling here)' : 'role: frontend (shared backend)');
-    },
-    log: (m) => output?.appendLine(m),
+function startSampler(s: Settings): void {
+  sampler?.stop();
+  const next = new Sampler(toSamplerOptions(s), (snap) => {
+    lastSnapshot = snap;
+    push(snap, next.history.all());
   });
-  service.start();
-}
-
-function restartService(s: Settings): void {
-  service?.dispose();
-  startService(s);
+  sampler = next;
+  output?.appendLine(`sampling here (pid ${process.pid}, every ${s.refreshInterval}s)`);
+  next.start();
 }
 
 function push(snap: Snapshot, history: HistoryPoint[]): void {
@@ -408,7 +411,7 @@ function push(snap: Snapshot, history: HistoryPoint[]): void {
           .map((a) => `${a.kind}=${a.available ? `${a.cards.length} cards` : 'n/a'}`)
           .join(' ');
         output.appendLine(
-          `[${role ?? '?'}] ${snap.scope.kind} cpu=${snap.cpu.usage.toFixed(1)}% of ${snap.cpu.cores} mem=${snap.memory.used}/${snap.memory.total} ${acc}`,
+          `pid ${process.pid} ${snap.scope.kind} cpu=${snap.cpu.usage.toFixed(1)}% of ${snap.cpu.cores} mem=${snap.memory.used}/${snap.memory.total} ${acc}`,
         );
       }
       // Printing the process list is opt-in per window: it costs nothing to
@@ -452,5 +455,5 @@ function writeProcessTable(snap: Snapshot, why: string): void {
 }
 
 export function deactivate(): void {
-  service?.dispose();
+  sampler?.stop();
 }

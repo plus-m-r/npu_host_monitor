@@ -2,7 +2,7 @@
   "name": "npu-monitor",
   "displayName": "NPU Host Monitor",
   "description": "Monitor NVIDIA GPU, Ascend NPU, CPU, memory, network, disks and the busiest processes of the host VS Code runs on — status bar + a customizable panel. Pure TypeScript, reads /proc and /sys, parses nvidia-smi and npu-smi.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "plusml",
   "repository": {
     "type": "git",
@@ -137,17 +137,23 @@
           "default": "nvidia-smi",
           "description": "Path or name of the nvidia-smi executable."
         },
+        "npuMonitor.shareSamples": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Reuse the raw readings another window on the same machine already took — the `/proc` counters, the cgroup limits and the `npu-smi` / `nvidia-smi` output — instead of collecting a second copy of the same numbers. Each window keeps its own timer, its own rates, its own history and its own panel, so a reused reading only saves the system calls; it is stamped with when it was taken and the delta is divided by that, never by this window's clock. A borrowed reading is never older than the window's own refresh interval, and a window that finds nothing fresh collects by itself, so no window depends on another one being open."
+        },
         "npuMonitor.shareBackend": {
           "type": "boolean",
           "default": true,
-          "description": "Share a single sampling backend across all VS Code windows on the same host, so multiple SSH connections reuse one set of npu-smi/nvidia-smi reads instead of sampling per window. Turn off to let every window sample independently."
+          "deprecated": true,
+          "markdownDescription": "Superseded by `npuMonitor.shareSamples`. Earlier versions elected one window as a shared sampling backend over a Unix socket, which could leave a later window with an empty panel; every window now samples on its own and only the readings themselves are shared. An existing value of this setting is still honoured."
         },
         "npuMonitor.processes.top": {
           "type": "number",
           "default": 8,
           "minimum": 0,
           "maximum": 200,
-          "description": "How many busiest processes to keep and show (ranked by CPU and by memory). 0 disables process sampling entirely, which also skips reading /proc/<pid> in the backend."
+          "description": "How many busiest processes to keep and show (ranked by CPU and by memory). 0 disables process sampling entirely, which also skips reading /proc/<pid>."
         },
         "npuMonitor.processes.log": {
           "type": "boolean",
@@ -185,7 +191,7 @@
             "mem",
             "rss"
           ],
-          "markdownDescription": "Which columns the top-process table shows, in order. Everything except `user`/`swap` (from `/proc/<pid>/status`), `ioR`/`ioW` (from `/proc/<pid>/io`) and `cmdline` is parsed for free from the `stat` line the sampler already reads, so enabling it costs no extra I/O; the marked columns only read those files for the surviving rows and only when enabled. Easiest to edit via the **Host Monitor: Configure Columns...** command. Changing this restarts the shared sampling backend."
+          "markdownDescription": "Which columns the top-process table shows, in order. Everything except `user`/`swap` (from `/proc/<pid>/status`), `ioR`/`ioW` (from `/proc/<pid>/io`) and `cmdline` is parsed for free from the `stat` line the sampler already reads, so enabling it costs no extra I/O; the marked columns only read those files for the surviving rows and only when enabled. Easiest to edit via the **Host Monitor: Configure Columns...** command. Changing this restarts sampling in this window."
         },
         "npuMonitor.accelerators.columns": {
           "type": "array",
@@ -220,7 +226,7 @@
             "temp",
             "power"
           ],
-          "markdownDescription": "Which columns the NPU/GPU table shows, in order. Vendor-only columns (`health`/`aiCore`/`hbm`/`sysMem` for NPU, `plim`/`memUtil`/`enc`/`dec`/`fan` for GPU) are skipped on the other kind automatically. For NVIDIA the enabled set drives exactly which fields are requested from `nvidia-smi --query-gpu`, so hiding a column really does reduce the CLI work. Easiest to edit via the **Host Monitor: Configure Columns...** command. Changing this restarts the shared sampling backend."
+          "markdownDescription": "Which columns the NPU/GPU table shows, in order. Vendor-only columns (`health`/`aiCore`/`hbm`/`sysMem` for NPU, `plim`/`memUtil`/`enc`/`dec`/`fan` for GPU) are skipped on the other kind automatically. For NVIDIA the enabled set drives exactly which fields are requested from `nvidia-smi --query-gpu`, so hiding a column really does reduce the CLI work. Easiest to edit via the **Host Monitor: Configure Columns...** command. Changing this restarts sampling in this window."
         },
         "npuMonitor.scope.mode": {
           "type": "string",
@@ -230,7 +236,7 @@
             "container"
           ],
           "default": "auto",
-          "markdownDescription": "Which resources the panel reports. `auto` switches to the container's own budget when the cgroup we run in is actually confined — a CPU quota or `cpuset`, a memory limit — so CPU percent, core count and memory totals describe the container instead of the whole machine; `host` always reports the machine and skips every cgroup read; `container` forces cgroup accounting even for an unlimited container. Read-only: the extension never writes to `/sys/fs/cgroup`. Changing this restarts the shared sampling backend."
+          "markdownDescription": "Which resources the panel reports. `auto` switches to the container's own budget when the cgroup we run in is actually confined — a CPU quota or `cpuset`, a memory limit — so CPU percent, core count and memory totals describe the container instead of the whole machine; `host` always reports the machine and skips every cgroup read; `container` forces cgroup accounting even for an unlimited container. Read-only: the extension never writes to `/sys/fs/cgroup`. Changing this restarts sampling in this window."
         },
         "npuMonitor.panel.chartHeight": {
           "type": "number",

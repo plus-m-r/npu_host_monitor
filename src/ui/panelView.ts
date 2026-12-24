@@ -22,7 +22,8 @@ export type PanelRequest =
  * A single editor-tab webview that renders the metric cards. It replays the
  * last payload to a panel that becomes visible again, and streams every new
  * snapshot while it is open. Which cards are shown and in what order is owned
- * by the frontend (this window), never by the shared backend.
+ * by this window alone: the sampler keeps no layout, so no other window can
+ * influence ours and no other window has to be alive for us to render.
  */
 export class MonitorPanel {
   private panel: vscode.WebviewPanel | undefined;
@@ -109,6 +110,15 @@ export class MonitorPanel {
     if (this.panel && this.panel.visible) {
       this.post();
     }
+  }
+
+  /**
+   * Is the panel actually on screen? The Top Processes card is the only consumer
+   * of the /proc/<pid> walk, so the sampler asks this instead of walking for a
+   * panel nobody is looking at; see sampler.ts.
+   */
+  get showsProcesses(): boolean {
+    return this.panel?.visible ?? false;
   }
 
   /** Push a new layout / display config into an already-open panel. */

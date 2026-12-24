@@ -146,7 +146,7 @@ const JS = `
   }
   /**
    * Render one cell from a column definition and a row object. Every value the
-   * backend may leave unset (a controller that is not delegated, a device that
+   * sampler may leave unset (a controller that is not delegated, a device that
    * does not report the field) shows as an em dash rather than 0 or NaN, so a
    * missing figure never masquerades as an idle one.
    */
@@ -250,7 +250,7 @@ const JS = `
     return (h||[]).map(function(x){return x[kind];}).filter(function(v){return typeof v==='number' && v>=0;});
   }
 
-  // The one rule for "draw an accelerator card": the backend reported a real
+  // The one rule for "draw an accelerator card": the sampler reported a real
   // device. A vendor that is absent (no CLI, no device, a failed query) simply
   // contributes no card \u2014 its internal reason string is never rendered, so a
   // card can never read "not found".
@@ -305,7 +305,7 @@ const JS = `
     return html;
   }
 
-  // Top processes: the backend sends the union of the top-N by CPU and by
+  // Top processes: the sampler sends the union of the top-N by CPU and by
   // memory; which one to display and how deep is decided here, per window.
   function renderProcs(s, data, sc, cols){
     const all=(s.processes||[]).slice();
@@ -315,7 +315,7 @@ const JS = `
     const list=cols&&cols.length?cols:[];
     const key = procSort==='mem' ? function(p){return p.rss;} : function(p){return p.cpuPct||0;};
     all.sort(function(a,b){ return key(b)-key(a) || (b.cpuPct||0)-(a.cpuPct||0); });
-    // Render every row the backend sent (up to a hard DOM cap) and hide the tail,
+    // Render every row the sampler sent (up to a hard DOM cap) and hide the tail,
     // so dragging the card\u2019s strip can reveal or hide rows live, with no re-render
     // and no extra sampling \u2014 the depth is pure per-window view state.
     const deep=all.slice(0, Math.min(all.length, MAX_ROWS));
@@ -372,7 +372,7 @@ const JS = `
   function escapeHtml(x){ return String(x==null?'':x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
 
   // Every card is addressable by id so a window can hide, reorder or stretch it
-  // without affecting the shared backend or any other window.
+  // without affecting any other window.
   function buildCards(data){
     const s=data.snapshot, h=data.history, sc=s.scope;
     const memP = s.memory.total?(s.memory.used/s.memory.total*100):0;
@@ -426,7 +426,7 @@ const JS = `
     cardEl.querySelectorAll('svg.spark').forEach(function(svg){ svg.style.height=px+'px'; });
   }
 
-  // Hard ceiling on process rows kept in the DOM, whatever the backend sent: the
+  // Hard ceiling on process rows kept in the DOM, whatever the sampler sent: the
   // card is small, and a very deep list belongs in the output channel, not here.
   var MAX_ROWS = 50;
 
@@ -674,7 +674,7 @@ const JS = `
         const ids=currentIds(data).filter(function(id){ return id!==from; });
         const at=ids.indexOf(to);
         ids.splice(at<0?ids.length:at, 0, from);
-        if(last){ last.order=ids; }   // keep the new order until the backend confirms it
+        if(last){ last.order=ids; }   // paint now, the host echoes the same order
         vscode.postMessage({ type:'orderCards', ids:ids });
       });
     });
@@ -721,8 +721,7 @@ const JS = `
         root.appendChild(gridEl(groups[g], data));
       }
     }
-    document.getElementById('stamp').textContent='updated '+new Date(data.snapshot.ts).toLocaleTimeString()
-      + (data.role ? ' \\u00b7 '+data.role : '');
+    document.getElementById('stamp').textContent='updated '+new Date(data.snapshot.ts).toLocaleTimeString();
     wireSorters(root);
     wireResize(root, data);
     wireDnd(root, data);
@@ -741,7 +740,6 @@ export interface PanelViewState {
   /** Displayed row count per table card id; what a chart-less strip writes. */
   rows: Record<string, number>;
   chartHeight: number;
-  role?: string;
   processRows: number;
   memoryScale: 'auto' | 'total';
   /** Enabled columns, already resolved to their slim render view. */

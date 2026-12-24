@@ -130,6 +130,7 @@ test('Sampler puts the ranked list on every snapshot', { skip: !hasProc }, async
       scopeMode: 'host',
       processColumns: ['pid', 'user', 'name', 'cpu', 'mem', 'rss'],
       accelColumns: [],
+      shareSamples: false,
     },
     (s) => snaps.push(s),
   );
@@ -154,6 +155,7 @@ test('Sampler skips /proc/<pid> work when processTop is 0', { skip: !hasProc }, 
       scopeMode: 'host',
       processColumns: ['pid', 'user', 'name', 'cpu', 'mem', 'rss'],
       accelColumns: [],
+      shareSamples: false,
     },
     (s) => snaps.push(s),
   );

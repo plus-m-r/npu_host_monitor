@@ -10,12 +10,12 @@ Pure TypeScript. It reads `/proc` and `/sys` directly and parses `npu-smi`, so t
 
 - **Status bar**: NPU / CPU / memory / temperature / network / disk, any subset, in your order, left or right.
 - **Panel** (`Host Monitor: Open`, or click a status bar item): cards for NPU, CPU (per‑core), memory (htop‑style, cache not counted as used), network and disk, each with an in‑memory sparkline.
-- **Your layout, per window**: the panel toolbar toggles any card on/off and drag‑reorders them; the strip at the bottom of a card drags its charts taller or shorter (double‑click it to reset). On a card with no curve — Top Processes — that same strip instead grows or shrinks how many rows are shown. The choice is stored in the window's workspace state — other windows and the shared backend keep their own.
+- **Your layout, per window**: the panel toolbar toggles any card on/off and drag‑reorders them; the strip at the bottom of a card drags its charts taller or shorter (double‑click it to reset). On a card with no curve — Top Processes — that same strip instead grows or shrinks how many rows are shown. The choice is stored in the window's workspace state, and every window keeps its own.
 - **Container-aware scope**: when VS Code runs inside a container or a bounded slice, the numbers are the *container's* — its CPU quota (`0.75` core is a real budget here), its `cpuset`, its `memory.max` — not the machine's. See [Container vs. host scope](#container-vs-host-scope).
-- **Top processes**: `/proc/<pid>/stat` is ranked by CPU (delta of `utime+stime`, 100% = one core) and by memory (RSS). Click the CPU / MEM header to re-sort; the backend keeps the union of both rankings so a quiet memory hog still shows up. The columns are configurable — see [Configurable columns](#configurable-columns).
+- **Top processes**: `/proc/<pid>/stat` is ranked by CPU (delta of `utime+stime`, 100% = one core) and by memory (RSS). Click the CPU / MEM header to re-sort; the sampler keeps the union of both rankings so a quiet memory hog still shows up. The columns are configurable — see [Configurable columns](#configurable-columns). The walk behind this card runs only while the panel is open (or `processes.log` is on), because nothing else consumes it.
 - **Ascend NPU**: per‑card AICore %, HBM used/total, power, temperature and health, parsed from `npu-smi` in a version‑tolerant way.
 - **Graceful degradation**: no `npu-smi` / no device → that accelerator contributes **no card**; system metrics keep working.
-- **Many windows, one sampler**: several VS Code / Remote‑SSH windows on the same host share a single sampling backend over a local Unix socket, so `npu-smi` / `nvidia-smi` is run once per host instead of once per window. If the backend window closes, another takes over automatically. Toggle with `npuMonitor.shareBackend`.
+- **Many windows, one reading per machine**: each VS Code / Remote‑SSH window samples on its own, so no window depends on another one being alive. What they share is the *readings*: whoever needs a figure collects it and hands it over through a small stamped file under `$XDG_RUNTIME_DIR` (or `/tmp`), and the others reuse it while it is fresh — so `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `/proc/diskstats`, the cgroup files, the `/proc/<pid>` walk and the `npu-smi` / `nvidia-smi` output are each collected about once per host per interval instead of once per window. Rates stay each window’s own: a borrowed reading is stamped with when it was taken, and the delta is divided by that. Toggle with `npuMonitor.shareSamples`.
 - **No telemetry**: everything stays on your host.
 
 ## Configurable columns
@@ -25,7 +25,7 @@ Both tables are driven by one registry (`src/columns.ts`), so which metrics you 
 - **Process columns**: `pid`, `user`, `name`, `state`, `cpu`, `mem`, `rss`, `vsize`, `ppid`, `threads`, `nice`, `etime` (AGE), `swap`, `ioR`, `ioW`, `cmdline`. Everything except user/swap (from `/proc/<pid>/status`), the disk counters (from `/proc/<pid>/io`) and cmdline comes out of the single `stat` line the walk already reads, so adding State / VIRT / PPID / THR / NI / AGE is **free of extra I/O**. The remaining files are read only for the ranked survivors, and only when a visible column asks for them.
 - **Accelerator columns**: `dev`, `name`, `health`, `util`, `aiCore`, `mem`, `memPct`, `hbm`, `sysMem`, `temp`, `power`, `plim`, `memUtil`, `enc`, `dec`, `fan`, `bus`. Vendor-only ones are tagged by kind — AICore / HBM / system-memory on Ascend NPU, power-cap / mem-util / encode / decode / fan on NVIDIA GPU — and are skipped automatically on the other. For NVIDIA the enabled set becomes **exactly** the `nvidia-smi --query-gpu` field list, so hiding a column really does reduce the CLI work.
 
-Adding a new metric is one entry in the registry plus, only if it needs a fresh file or query field, the collector code that fills it. Because column selection changes what the backend collects, editing either setting restarts the shared sampler.
+Adding a new metric is one entry in the registry plus, only if it needs a fresh file or query field, the collector code that fills it. Because column selection changes what gets collected, editing either setting restarts this window's sampler.
 
 ## NPU metrics
 
@@ -64,6 +64,8 @@ Every confined card also keeps a `whole host` reference line, so the two views a
 
 `npuMonitor.scope.mode` picks the policy: `auto` (default — confine only when a limit really exists), `host` (always the machine, and no cgroup file is read at all), `container` (force cgroup accounting even for an unlimited container).
 
+Two rules keep the two kinds of figure from being confused for each other. **A budget is the tightest finite limit anywhere on our chain of cgroups**, because the kernel enforces every ancestor's limit on us and runtimes/systemd routinely set it on a parent slice rather than on the leaf we sit in — reading only the leaf sees `max` and concludes the whole machine is ours. Only inside a private cgroup namespace (where the mount shows nothing but our own subtree) are ancestors consulted at all; on a host session just our own cgroup is. **Usage, the process set and io come from the leaf**, because a level above us also counts processes that are not ours. Both cgroup layouts are handled: v2 unified, and v1 with one mount per controller — where `memory.memsw.*` is memory *plus* swap (so the swap budget is the difference, not the file's value) and the io counters live in `blkio.throttle.io_service_bytes[_recursive]`.
+
 All of it is read-only: `/proc/self/cgroup`, the files under our own cgroup directory, and the existence of marker files such as `/.dockerenv`. Nothing is ever written to `/sys/fs/cgroup`, no directory is created, no other user's `/proc/<pid>` is opened, and no extra-privileged command is run — anything a locked-down container forbids simply degrades to the host figure with a note instead of an error.
 
 ## Chart amplitude
@@ -81,7 +83,7 @@ Auto-fitted bands already make a slow drift visible, but a short trend window is
 | `npuMonitor.npu.enabled` | `true` | Collect NPU metrics via `npu-smi` |
 | `npuMonitor.npu.command` | `npu-smi` | Path or name of the `npu-smi` executable |
 | `npuMonitor.gpu.enabled` / `.command` | `true` / `nvidia-smi` | GPU equivalent |
-| `npuMonitor.shareBackend` | `true` | Reuse one sampling backend for all windows on the host |
+| `npuMonitor.shareSamples` | `true` | Reuse another window's raw readings on this machine (`/proc` counters, cgroup limits, accelerator CLI output) |
 | `npuMonitor.processes.top` | `8` | Rows kept per ranking; `0` skips reading `/proc/<pid>` entirely |
 | `npuMonitor.processes.log` | `false` | Print the top-process list to the output channel each refresh |
 | `npuMonitor.processes.columns` | `pid,user,name,cpu,mem,rss` | Ordered column ids for the top-process table (see [Configurable columns](#configurable-columns)) |
@@ -90,7 +92,7 @@ Auto-fitted bands already make a slow drift visible, but a short trend window is
 | `npuMonitor.panel.chartHeight` | `72` | Default chart height in px (24–600); per-card drag overrides it, double-click restores it |
 | `npuMonitor.memory.chartScale` | `auto` | Memory trend axis: `auto` fits the observed band, `total` pins it to 0..MemTotal |
 
-Display settings (status bar items, alignment, panel card layout and heights, how many process rows to show) are per window; sampling settings (`refreshInterval`, providers, `processes.top`, `scope.mode`) belong to the backend and take effect through re-election.
+Display settings (status bar items, alignment, panel card layout and heights, how many process rows to show) are per window; sampling settings (`refreshInterval`, providers, `processes.top`, `scope.mode`) rebuild this window's sampler.
 
 ## Commands
 
@@ -121,6 +123,9 @@ Package with `npx @vscode/vsce package` (set a real `publisher` in `package.json
 - The process list is host-wide unless the cgroup is confined, in which case it is the container's own pids — there is no per‑process NPU/GPU attribution and no on‑disk history yet (planned).
 - `scope.mode = "container"` on a host that has no readable `cpu.stat` / `memory.current` for our slice falls back to host figures, because there is nothing to attribute usage to.
 - Hosts with `lxcfs` or a fully namespaced `/proc` already report container numbers by themselves; the cgroup path is then only used for the budget, not the counters.
+- With `npuMonitor.shareSamples` on, a figure can be up to one refresh interval older than the moment you looked at it, since it may have been collected by another window. It is never older than the interval this window would have waited anyway, its rate is computed from the instant it was actually taken, and a reading produced by a different machine, container or command line is discarded rather than reused — relevant when `$TMPDIR` is a shared network mount. The shared files are a few tens of kilobytes per interval, in a `0700` per-user directory.
+- Sharing only saves work when the windows ask at different moments, which is what opening them at different times gives. Two windows that ask within a few milliseconds of each other both find nothing to reuse and each collect for themselves — the same cost as with sharing switched off, and the reason there is no lock, queue or owner here at all.
+- `Host Monitor: Print process table` on a window whose panel has never been open needs two runs: the first walk can only seed the counters, the ranking needs a previous sample.
 
 ## License
 
