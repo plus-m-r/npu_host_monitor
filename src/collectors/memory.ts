@@ -1,0 +1,48 @@
+import * as fs from 'fs';
+import { MemoryMetrics } from '../core/types';
+
+const PROC_MEMINFO = '/proc/meminfo';
+
+function kb(bytesValue: number): number {
+  // meminfo reports kB; store bytes.
+  return bytesValue * 1024;
+}
+
+export function readMemory(): MemoryMetrics {
+  const map = new Map<string, number>();
+  try {
+    const text = fs.readFileSync(PROC_MEMINFO, 'utf8');
+    for (const line of text.split('\n')) {
+      const m = /^(\w+):\s+(\d+)\s*kB/.exec(line);
+      if (m) {
+        map.set(m[1], Number(m[2]));
+      }
+    }
+  } catch {
+    return { total: 0, used: 0, free: 0, cache: 0, buffers: 0, swapTotal: 0, swapUsed: 0 };
+  }
+
+  const get = (k: string) => map.get(k) ?? 0;
+  const total = kb(get('MemTotal'));
+  const free = kb(get('MemFree'));
+  const buffers = kb(get('Buffers'));
+  // MemAvailable is the modern, accurate "free-ish" figure.
+  const available = map.has('MemAvailable') ? kb(get('MemAvailable')) : free + buffers + kb(get('Cached'));
+  const cache = kb(get('Cached')) + kb(get('SReclaimable'));
+  const shared = kb(get('Shmem'));
+  // htop-style used: total - free - buffers - cache(reclaimable) - slab reclaimable
+  const used = Math.max(0, total - available);
+  const swapTotal = kb(get('SwapTotal'));
+  const swapFree = kb(get('SwapFree'));
+  const swapUsed = Math.max(0, swapTotal - swapFree);
+
+  return {
+    total,
+    used,
+    free,
+    cache: Math.max(0, cache - shared),
+    buffers,
+    swapTotal,
+    swapUsed,
+  };
+}

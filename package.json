@@ -1,0 +1,123 @@
+{
+  "name": "npu-monitor",
+  "displayName": "NPU Host Monitor",
+  "description": "Monitor Ascend NPU, CPU, memory, network and disks of the host VS Code runs on — status bar + a lightweight panel. Pure TypeScript, reads /proc and /sys, parses npu-smi.",
+  "version": "0.1.0",
+  "publisher": "your-publisher",
+  "license": "LicenseRef-MITNC-1.0",
+  "icon": "media/icon.png",
+  "galleryCategory": "Other",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "npu",
+    "ascend",
+    "monitor",
+    "cpu",
+    "memory",
+    "htop",
+    "host",
+    "gpu"
+  ],
+  "os": [
+    "linux"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "npuMonitor.open",
+        "title": "Open",
+        "category": "Host Monitor"
+      },
+      {
+        "command": "npuMonitor.refresh",
+        "title": "Refresh",
+        "category": "Host Monitor"
+      },
+      {
+        "command": "npuMonitor.setOutputLevel",
+        "title": "Toggle verbose log",
+        "category": "Host Monitor"
+      }
+    ],
+    "configuration": {
+      "title": "NPU Host Monitor",
+      "properties": {
+        "npuMonitor.refreshInterval": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0.5,
+          "maximum": 60,
+          "description": "Seconds between two refreshes."
+        },
+        "npuMonitor.statusBar.items": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "npu",
+              "cpu",
+              "memory",
+              "temp",
+              "net",
+              "disk"
+            ]
+          },
+          "default": [
+            "npu",
+            "cpu",
+            "memory"
+          ],
+          "description": "Which figures to show in the status bar, in order. Empty: nothing."
+        },
+        "npuMonitor.statusBar.alignment": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right"
+          ],
+          "default": "right",
+          "description": "Alignment of the status bar items."
+        },
+        "npuMonitor.history.points": {
+          "type": "number",
+          "default": 180,
+          "minimum": 0,
+          "maximum": 100000,
+          "description": "How many samples to keep in memory for the panel sparklines. 0 disables charts."
+        },
+        "npuMonitor.npu.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Collect Ascend NPU metrics via npu-smi."
+        },
+        "npuMonitor.npu.command": {
+          "type": "string",
+          "default": "npu-smi",
+          "description": "Path or name of the npu-smi executable."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile",
+    "test": "node --test \"out/test/*.test.js\"",
+    "vsce:package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}
