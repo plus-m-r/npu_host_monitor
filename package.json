@@ -2,7 +2,7 @@
   "name": "npu-monitor",
   "displayName": "NPU Host Monitor",
   "description": "Monitor NVIDIA GPU, Ascend NPU, CPU, memory, network, disks and the busiest processes of the host VS Code runs on — status bar + a customizable panel. Pure TypeScript, reads /proc and /sys, parses nvidia-smi and npu-smi.",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "publisher": "plusml",
   "repository": {
     "type": "git",

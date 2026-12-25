@@ -264,10 +264,13 @@ const JS = `
     const c=s.cpu;
     const confined=sc && sc.confined;
     const ids=c.perCoreIds||[];
-    const cores=(c.perCore||[]);
+    // perCore, not cores: the budget rows below call the outer cores() formatter,
+    // and a local const of that name shadows it for the whole function body, so a
+    // container snapshot died with "cores is not a function" and painted nothing.
+    const perCore=(c.perCore||[]);
     let cells='';
-    for(let i=0;i<cores.length;i++){
-      const v=cores[i], label=confined&&ids.length?('cpu'+ids[i]):('core '+i);
+    for(let i=0;i<perCore.length;i++){
+      const v=perCore[i], label=confined&&ids.length?('cpu'+ids[i]):('core '+i);
       cells+='<div class="core" title="'+label+' '+pct(v)+'"><i style="height:'+Math.min(100,v)+'%;background:'+fillColor(v)+'"></i></div>';
     }
     let html='<div class="row"><span class="big">'+pct1(c.usage)+'</span><span class="k">of '+coresOf(sc)+' cores</span></div>';
@@ -281,7 +284,7 @@ const JS = `
     html+='<div class="row"><span class="k">load '+(confined?'(host)':'')+'</span><span>'+c.load.map(x=>one(x,2)).join(' / ')+'</span></div>';
     if(confined && sc.host){ html+='<div class="row"><span class="k">whole host</span><span class="muted">'+pct1(sc.host.cpuUsage)+' of '+sc.hostCores+' cpus</span></div>'; }
     if(cells){ html+='<div class="cores">'+cells+'</div>'; }
-    else if(confined && !c.perCore.length){ html+='<div class="k" style="margin-top:6px">a CPU quota is not pinned to cores, so there is no per-core strip</div>'; }
+    else if(confined && !perCore.length){ html+='<div class="k" style="margin-top:6px">a CPU quota is not pinned to cores, so there is no per-core strip</div>'; }
     return html;
   }
 

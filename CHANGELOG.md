@@ -2,6 +2,14 @@
 
 All notable changes to this extension are documented here.
 
+## [0.7.1] - 2026-12-25
+
+### Fixed
+- **The panel is no longer empty inside a container.** `renderCpu` declared `const cores = (c.perCore || [])`, which shadows the outer `cores(n)` formatter for the whole function body, so the `cpu budget` row a few lines below it — `cores(sc.cpuQuota)`, and `cores(sc.cores)` where there is neither a quota nor a cpuset — called an array. `render()` threw `TypeError: cores is not a function` before it had touched the DOM, and what stayed on screen was the static shell: the title, and nothing else. Only frames whose scope is confined take that path, so the reported symptom was a correct status bar over a blank panel — the status bar is host-side code and never runs the webview script, which is exactly why one half of the UI kept working while the other painted nothing. The local array is now `perCore`; the formatter keeps the only binding under its own name.
+
+### Tests
+- **The panel script is executed by the suite now, which it never was.** Its rendering lives in a template literal in `src/webview/html.ts`, so `tsc` does not parse it and 100 green tests on the collection side said nothing about it — the same asymmetry that let a shadowed name reach a release. `test/webview.test.ts` extracts the emitted inline script, runs it in a `node:vm` context against a minimal DOM, and feeds it the payload `MonitorPanel.post()` really sends (a hand-built `Snapshot` plus columns through the real `selectCols`/`toColView`). Asserted per frame: every card is built, the confined CPU card states its budget figure (`0.75 quota`, `cpuset 4 cores`, `96 cores`), the host reference and the throttled row survive, a cgroup without io accounting shows no host diskstats, and an absent vendor contributes no card rather than a `not found`. Three confined shapes are covered because the fourth reachable one — a cpuset — passes with the bug in place, and a single container case would have been a guard that agrees with the breakage. Measured against the 0.7.0 sources: **4 of the 8 new tests fail** with `TypeError: cores is not a function`; with the rename, **108 pass, 0 fail**.
+
 ## [0.7.0] - 2026-12-24
 
 ### Fixed
