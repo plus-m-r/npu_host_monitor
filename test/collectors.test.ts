@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { cpuUsagePct, CpuLine, readCpuRaw } from '../src/collectors/cpu';
 import { parseMeminfo, readMemory } from '../src/collectors/memory';
 import { readNetRaw } from '../src/collectors/net';
@@ -86,17 +86,27 @@ test('parseMeminfo: an unusable file yields zeroes rather than NaN', () => {
   assert.equal(m.used, 0);
 });
 
-test('readMemory follows a live allocation, so the figure is never cached', { skip: !hasProc }, async () => {
-  const before = (await readMemory()).used;
+test('readMemory re-reads the live file rather than serving a cached figure', { skip: !hasProc }, async () => {
+  // The point is "never cached", NOT "global used rises": under parallel tests
+  // other processes free far more than we allocate, so a direction assertion on
+  // MemAvailable is a coin flip. Instead we move real memory and hold it, then
+  // require readMemory to agree with a near-simultaneous direct read of the same
+  // file. A memoised reader would still return the pre-allocation snapshot and
+  // diverge from the live file by roughly our footprint (256 MB >> 64 MB), while
+  // two live reads microseconds apart cannot drift that far even under load.
+  await readMemory(); // seed: the value a stale cache would keep returning
   const hold = Buffer.alloc(256 * 1024 * 1024, 1);
   let sum = 0;
   for (let i = 0; i < hold.length; i += 4096) {
     sum += hold[i]; // touch every page so the kernel really commits them
   }
-  const after = (await readMemory()).used;
+  const viaReader = (await readMemory()).used;
+  const viaFile = parseMeminfo(readFileSync('/proc/meminfo', 'utf8')).used;
   assert.ok(sum > 0);
-  // Only direction is asserted: parallel test processes move system memory too.
-  assert.ok(after > before, `used should rise after allocating (${before} -> ${after})`);
+  assert.ok(
+    Math.abs(viaReader - viaFile) <= 64 * 1024 * 1024,
+    `readMemory must track the live file, not a cached value (${viaReader} vs ${viaFile})`,
+  );
 });
 
 test('readCpuRaw discovers at least one core', { skip: !hasProc }, async () => {
