@@ -424,9 +424,11 @@ const JS = `
 
   // Stretch every sparkline of one card; the viewBox is unitless and the stroke
   // uses vector-effect, so height changes amplitude without distorting weight.
-  function setChartHeight(cardEl, px){
-    if(!cardEl) return;
-    cardEl.querySelectorAll('svg.spark').forEach(function(svg){ svg.style.height=px+'px'; });
+  // el, not cardEl: a parameter of that name would shadow the outer cardEl()
+  // builder for the whole body — the same "x is not a function" trap as cores.
+  function setChartHeight(el, px){
+    if(!el) return;
+    el.querySelectorAll('svg.spark').forEach(function(svg){ svg.style.height=px+'px'; });
   }
 
   // Hard ceiling on process rows kept in the DOM, whatever the sampler sent: the

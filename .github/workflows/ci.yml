@@ -1,0 +1,36 @@
+name: CI
+
+# Branch gate: compile + test on every push to main and every PR, so a change
+# that does not build can no longer sit on the default branch unnoticed. The
+# publish workflow only runs on `v*` tags, which is far too late to catch a
+# plain `tsc` error (this guard exists because a v0.7.1 test hit exactly that:
+# a `readonly` reassignment that only `npm run compile` catches).
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile
+        run: npm run compile
+
+      - name: Test
+        run: npm test

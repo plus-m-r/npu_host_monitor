@@ -11,15 +11,21 @@ import { HistoryPoint, ResourceScope, Snapshot } from '../src/core/types';
  * `tsc` never reads it and the project's type checks cannot see a name collision
  * inside it — this file is the only place the panel's own code is executed.
  *
+ * Scope, stated plainly so the coverage is not over-read: this harness drives the
+ * BUILD path (`createElement` / `appendChild`, and any crash in `render()`,
+ * `buildCards`, `render*`). Card *contents* are handed to `innerHTML`, which the
+ * minimal DOM below keeps an opaque string — so `wireSorters` (which queries
+ * `th[data-sort]`) and the live `setProcRows` / `STRIPS` row-height DOM find no
+ * real elements and are deliberately NOT exercised here. A test below pins that
+ * opacity, so the boundary is a fact of the suite rather than a silent gap.
+ *
  * It exists because of a blank panel behind a correct status bar. `renderCpu`
  * declared `const cores = (c.perCore || [])`, which shadowed the outer `cores(n)`
  * formatter for the whole function body, so the `cpu budget` row below it called an
  * array: every frame taken inside a container threw `cores is not a function` out of
  * `render()` before the DOM was touched, leaving the static shell — a title and
  * nothing else. Host frames were fine, which is why a host-only check passes with
- * the bug in place. The DOM here is deliberately minimal: assertions are about what
- * the panel builds, so markup it parses through `innerHTML` stays an opaque string
- * and what surfaces is a crash in the build path.
+ * the bug in place.
  */
 
 const KiB = 1024;
@@ -34,6 +40,8 @@ class FakeEl {
   readonly dataset: Record<string, string> = {};
   readonly style: Record<string, string> = {};
   readonly classes = new Set<string>();
+  /** Raw attribute names set via setAttribute, so an `[attr]` selector can see them. */
+  readonly attrs = new Map<string, string>();
   id = '';
   textContent = '';
   draggable = false;
@@ -47,7 +55,9 @@ class FakeEl {
     return [...this.classes].join(' ');
   }
   set className(v: string) {
-    this.classes = new Set(String(v).split(/\s+/).filter(Boolean));
+    // Mutate in place, like the other readonly collections: `classes` stays readonly.
+    this.classes.clear();
+    for (const c of String(v).split(/\s+/).filter(Boolean)) this.classes.add(c);
   }
   get innerHTML(): string {
     return this.markup;
@@ -79,6 +89,7 @@ class FakeEl {
     return null;
   }
   setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value); // keep the raw name too, for `[data-*]` selectors
     if (name.startsWith('data-')) {
       this.dataset[name.slice(5)] = value;
     } else {
@@ -121,8 +132,18 @@ function matches(el: FakeEl, selector: string): boolean {
       if (hit[2] && el.id !== hit[2]) {
         return false;
       }
-      if (hit[3] && el.dataset[hit[3]] === undefined && (el as unknown as Record<string, unknown>)[hit[3]] === undefined) {
-        return false;
+      if (hit[3]) {
+        // Reflect real attribute state: an explicit attribute, a `data-*` already
+        // mapped into dataset, or a truthy backing property — so a selector like
+        // `[draggable]` no longer matches an element that never set it.
+        const attr = hit[3];
+        const present =
+          el.attrs.has(attr) ||
+          (attr.startsWith('data-') ? attr.slice(5) in el.dataset : attr in el.dataset) ||
+          Boolean((el as unknown as Record<string, unknown>)[attr]);
+        if (!present) {
+          return false;
+        }
       }
     }
     return rest === '' || tokens > 0;
@@ -200,9 +221,9 @@ const history = (): HistoryPoint[] =>
   }));
 
 /** Exactly the payload `MonitorPanel.post()` sends: PanelData merged with PanelViewState. */
-const payload = (s: Snapshot): Record<string, unknown> => {
+const payload = (s: Snapshot, hidden: string[] = []): Record<string, unknown> => {
   const view: PanelViewState = {
-    hidden: [],
+    hidden,
     order: [],
     charts: {},
     rows: {},
@@ -224,7 +245,7 @@ interface Page {
   readonly stamp: FakeEl;
 }
 
-function paint(s: Snapshot): Page {
+function paint(s: Snapshot, hidden: string[] = []): Page {
   // The two object arguments only serve local resource URIs, which this panel does
   // not load; the CSP source is what the emitted script tag needs.
   const html = renderHtml({} as never, {} as never, 'vscode-webview://test');
@@ -263,7 +284,7 @@ function paint(s: Snapshot): Page {
 
   let error: unknown;
   try {
-    onMessage!({ data: { type: 'snapshot', data: payload(s) } });
+    onMessage!({ data: { type: 'snapshot', data: payload(s, hidden) } });
   } catch (e) {
     error = e;
   }
@@ -333,10 +354,11 @@ const CONFINED: Array<{ name: string; snapshot: Snapshot; budget: string }> = [
       disk: { readRate: null, writeRate: null, devices: [] },
       scope: scope({
         confined: true, kind: 'container', path: '/sys/fs/cgroup/memory/docker/aec5',
-        cores: 96, memLimit: null, procs: 12, detail: 'unlimited, host totals apply',
+        // cores != hostCores so the budget row proves it read sc.cores, not the host.
+        cores: 48, hostCores: 96, memLimit: null, procs: 12, detail: 'unlimited, host totals apply',
       }),
     }),
-    budget: '96 cores',
+    budget: '48 cores',
   },
 ];
 
@@ -345,9 +367,11 @@ for (const c of CONFINED) {
     const page = paint(c.snapshot);
     assert.equal(page.error, undefined, 'a confined snapshot must not take the panel down');
     assert.deepEqual(cardIds(page.cards), CARDS);
-    // Pin the figure the crashing line was there to produce, not just its absence.
-    assert.match(cardHtml(page.cards, 'cpu'), /cpu budget/);
-    assert.match(cardHtml(page.cards, 'cpu'), new RegExp(c.budget));
+    // Anchor to the `cpu budget` row itself, so the figure is proven to come from
+    // that line — not merely to appear somewhere on the card. The `of <n> cores`
+    // header would otherwise satisfy a loose match and hide a wrong-source bug.
+    const escaped = c.budget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(cardHtml(page.cards, 'cpu'), new RegExp(`cpu budget</span><span>${escaped}`));
   });
 }
 
@@ -380,4 +404,69 @@ test('panel: the default columns reach the tables they belong to', () => {
   const procs = cardHtml(page.cards, 'procs');
   assert.match(procs, /python/);
   assert.match(procs, /1378439/);
+});
+
+test('panel: the toolbar mirrors the cards and decodes their titles', () => {
+  const page = paint(snapshot());
+  assert.equal(page.error, undefined);
+  const chips = page.toolbar.children.filter((c) => c.classes.has('chip'));
+  // One chip per card, plus the two actions ("reset layout" and "columns").
+  assert.equal(chips.length, cardIds(page.cards).length + 2);
+  const text = chips.map((c) => c.textContent).join('|');
+  // The io card is authored "Network &amp; Disk"; the chip must show the entity decoded.
+  assert.match(text, /Network & Disk/);
+  assert.equal(text.includes('&amp;'), false, 'the toolbar must not leak the HTML entity');
+  assert.match(text, /reset layout/);
+});
+
+test('panel: hiding a card dims its toolbar chip rather than removing it', () => {
+  const page = paint(snapshot(), ['io']);
+  const chips = page.toolbar.children.filter((c) => c.classes.has('chip'));
+  const io = chips.find((c) => /Network & Disk/.test(c.textContent));
+  assert.ok(io, 'a hidden card still gets a chip so it can be brought back');
+  assert.equal(io.classes.has('off'), true);
+  assert.equal(cardIds(page.cards).includes('io'), false, 'but it is gone from the grid');
+});
+
+test('panel: card contents stay opaque markup, so this DOM covers the build path only', () => {
+  // Pins the harness boundary on purpose: the sortable headers live behind
+  // innerHTML and are not parsed into elements, so wireSorters/setProcRows have
+  // nothing to act on here. If someone later parses innerHTML, this test changes
+  // first, before the gap quietly disappears from view.
+  const page = paint(snapshot());
+  assert.equal(page.cards.querySelectorAll('th').length, 0, 'table markup is not parsed into nodes');
+  assert.match(cardHtml(page.cards, 'procs'), /<th[^>]*data-sort="cpu"/, '...but the markup really is there');
+});
+
+test('panel script: no callable is shadowed by a local name (the cores / cardEl class)', () => {
+  // tsc cannot read the template literal, and the runtime only trips when a frame
+  // happens to reach the shadowed call — exactly how `cores` shipped, and how the
+  // `setChartHeight(cardEl, ...)` parameter would have shadowed the cardEl builder.
+  // Statically forbid any declared function name from being re-bound as a local
+  // const/let/var or reused as a parameter: both are the same "x is not a function".
+  const html = renderHtml({} as never, {} as never, 'vscode-webview://x');
+  const emitted = /<script nonce="[^"]*">([\s\S]*)<\/script>/.exec(html)?.[1];
+  assert.ok(emitted, 'expected the emitted inline script');
+  // Drop comments so prose like "not a function" cannot create phantom declarations.
+  const src = emitted.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+
+  const callables = new Set<string>();
+  for (const m of src.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)) callables.add(m[1]);
+  assert.ok(callables.size > 20, 'sanity: the panel script should declare many helpers');
+
+  const params = new Set<string>();
+  for (const m of src.matchAll(/\bfunction\s*[A-Za-z_$\w]*\s*\(([^)]*)\)/g)) {
+    for (const p of m[1].split(',')) {
+      const id = p.trim().split(/[\s=,]/)[0];
+      if (id) params.add(id);
+    }
+  }
+  for (const m of src.matchAll(/([A-Za-z_$][\w$]*)\s*=>/g)) params.add(m[1]);
+
+  const violations: string[] = [];
+  for (const name of callables) {
+    if (new RegExp(`\\b(?:const|let|var)\\s+${name}\\b`).test(src)) violations.push(`${name} (re-declared)`);
+    if (params.has(name)) violations.push(`${name} (parameter)`);
+  }
+  assert.deepEqual(violations, [], `shadowed callable(s): ${violations.join(', ')}`);
 });
